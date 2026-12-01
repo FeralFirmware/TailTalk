@@ -57,7 +57,8 @@ use tokio::io::AsyncRead;
 /// Which printer an option card is fitted to, as its NBP type shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImageWriterModel {
-    OG, /// Not originally supported, but works via InkTalk
+    /// Not originally supported, but works via InkTalk
+    OG,
     #[default]
     II,
     LQ,

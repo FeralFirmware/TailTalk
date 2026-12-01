@@ -6,7 +6,7 @@
 ///
 /// The other part of this I found is that modern prints tend to generate _enormous_ PostScript files,
 /// and these are both slow to send to the printer and take significant time ot process (on the order of 5-10 minutes).
-/// With this we now pre-rasterize the PostScript to a smaller PostScript file (with rasterized pages) before sending
+/// With this we now pre-rasterise the PostScript to a smaller PostScript file (with rasterised pages) before sending
 /// to the printer, which is much faster - it typically starts printing as soon as the job is fully sent.
 /// The rasterization is done via Ghostscript, which must be installed on the system for this to work.
 use std::{
@@ -25,7 +25,7 @@ use tailtalk::{
     adsp::AdspAddress,
     atp::{Atp, AtpAddress},
     ddp::DdpHandle,
-    imagewriter::{self, ImageWriter},
+    imagewriter::{self, ImageWriter, ImageWriterModel},
     nbp::NbpHandle,
     pap::PapClient,
     stylewriter::{
@@ -164,19 +164,6 @@ fn stylewriter_rendering(color_mode: Option<&str>, color_capable: bool) -> Rende
     }
 }
 
-/// ImageWriter margins for a given paper width, in hundredths of a mm
-/// (left, right, top, bottom).
-///
-/// Only the right margin is ever non-zero. The head starts at column 0 and
-/// `imagewriter_safe_page` clamps width to `IW_MAX_WIDTH_PT`, so paper wider
-/// than 8 inches carries an unprintable strip of exactly the excess, and
-/// narrower paper carries none. Vertically the printer feeds continuously and
-/// the bridge crops nothing, so top and bottom are 0.
-fn imagewriter_margins_hmm(width_hmm: i32) -> (i32, i32, i32, i32) {
-    let max_width_hmm = (IW_MAX_WIDTH_PT as f64 / 72.0 * 2540.0).round() as i32;
-    (0, (width_hmm - max_width_hmm).max(0), 0, 0)
-}
-
 /// Builds one `media-col-database` entry: the media-size collection plus,
 /// when known, the printer's unprintable margins (left, right, top, bottom).
 fn media_col_entry(w: i32, h: i32, margins: Option<(i32, i32, i32, i32)>) -> Option<IppValue> {
@@ -229,7 +216,7 @@ enum PrinterKind {
     /// "StyleWriter1200AT" for the printers the Color SW 1500 driver drives.
     StyleWriter,
     /// Apple ImageWriter II driven over PAP (NBP type "ImageWriter"). No
-    /// PostScript interpreter, so every job is rasterized by Ghostscript rather
+    /// PostScript interpreter, so every job is rasterised by Ghostscript rather
     /// than handed to the printer as-is.
     ImageWriter,
 }
@@ -245,10 +232,15 @@ const SW_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a print job waits in the adapter's queue before it is withdrawn.
 const SW_QUEUE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
-/// Ghostscript's `iwhi`/`iwhic` devices (ImageWriter II) are 160x144 dpi; report the
-/// lower (vertical) figure for `printer-resolution-*` since IPP wants one
-/// symmetric value and this errs toward not overstating detail.
-const IW_DPI: u32 = 144;
+/// The vertical DPI for the OG ImageWriter and the II
+const IW_VERTICAL_DPI: u32 = 144;
+/// The horizontal DPI For the OG ImageWriter and the II
+const IW_HORIZONTAL_DPI: u32 = 160;
+/// The vertical DPI for the ImageWriter LQ
+const IW_LQ_VERTICAL_DPI: u32 = 216;
+/// The horizontal DPI for the ImageWriter LQ
+const IW_LQ_HORIZONTAL_DPI: u32 = 320;
+
 /// Printable width: 8 inches, the full travel of the print head.
 ///
 /// This is a property of the printer, not of the paper. Appendix D allows
@@ -261,6 +253,8 @@ const IW_DPI: u32 = 144;
 /// starts each line "as far left as the print head can travel" (position 0,
 /// ESC L default 000), so the whole unprintable strip is on the right.
 const IW_MAX_WIDTH_PT: f32 = 576.0;
+/// 13.6 inch maximum size taken from the LQ's manual table C-1.
+const LQ_MAX_WIDTH_PT: f32 = 979.2;
 /// Page height must be an exact multiple of this many points (48 dots at
 /// 144dpi). Anything else makes gdevadmp's internal band-buffer sizing return a
 /// negative "unexpected value" and abort the whole job.
@@ -282,15 +276,127 @@ const IW_HEIGHT_GRANULARITY_PT: f32 = 24.0;
 /// allocation, so the number only has to clear that with room to spare;
 /// Ghostscript still takes what the page needs and no more, which for the
 /// worst case here is a peak RSS of 48MB. A job somehow needing more than this
-/// bands, comes out blank, and is caught by `imagewriter_raster_has_ink`.
-///
-/// There is no switch for "never band": `-dBandingNever`, `-dNOBAND` and
-/// `-dBandingType=2` are all silently swallowed as user params and do nothing.
+/// bands, comes out blank, and is caught by [`IwProfile::raster_has_ink`].
 const IW_MAX_BITMAP: u64 = 128 * 1024 * 1024;
+const IW_LQ_MAX_BITMAP: u64 = 512 * 1024 * 1024;
+
+/// Represents a ready-to-print ImageWriter profile for rasterising print data with Ghostscript.
+/// Created via [`IwProfile::of`].
+#[derive(Copy, Clone)]
+struct IwProfile {
+    /// What horizontal DPI value we report to IPP clients
+    horizontal_dpi: u32,
+    /// What vertical DPI value we report to IPP clients
+    vertical_dpi: u32,
+    /// How far the head can move over, in points.
+    max_width: f32,
+    /// What Ghostscript driver to use for b+w mode
+    gs_bw_driver: &'static str,
+    /// What Ghostscript driver to use for color mode
+    /// Optional, as the original ImageWriter has no color option.
+    gs_color_driver: Option<&'static str>,
+    /// What ImageWriter command starts dot data for that device's output
+    ink_marker: [u8; 2],
+    /// Workaround marker for the Ghostscript bug
+    max_bitmap: u64,
+}
+
+impl IwProfile {
+    const II: IwProfile = IwProfile {
+        horizontal_dpi: IW_HORIZONTAL_DPI,
+        vertical_dpi: IW_VERTICAL_DPI,
+        max_width: IW_MAX_WIDTH_PT,
+        gs_bw_driver: "iwhi",
+        gs_color_driver: Some("iwhic"),
+        ink_marker: *b"\x1bG",
+        max_bitmap: IW_MAX_BITMAP,
+    };
+    // The ImageWriter II is a superset of the original IW, and is why we treat the OG
+    // as a no-color II.
+    const OG: IwProfile = IwProfile { gs_color_driver: None, ..Self::II };
+    const LQ: IwProfile = IwProfile {
+        horizontal_dpi: IW_LQ_HORIZONTAL_DPI,
+        vertical_dpi: IW_LQ_VERTICAL_DPI,
+        max_width: LQ_MAX_WIDTH_PT,
+        gs_bw_driver: "iwlq",
+        gs_color_driver: Some("iwlqc"),
+        ink_marker: *b"\x1bC",
+        max_bitmap: IW_LQ_MAX_BITMAP,
+    };
+
+    /// Given an ImageWriter model, returns a printing profile matching it
+    const fn of(model: ImageWriterModel) -> &'static IwProfile {
+        match model {
+            ImageWriterModel::OG => &Self::OG,
+            ImageWriterModel::II => &Self::II,
+            ImageWriterModel::LQ => &Self::LQ,
+        }
+    }
+
+    /// Returns true if color printing is supported for this model
+    const fn has_color(&self) -> bool {
+        self.gs_color_driver.is_some()
+    }
+
+    /// Returns the unprintable margin area as a set of (left, right, top, bottom) coordinates
+    /// in hundredths of a millimetre for a given paper width.
+    fn margins(&self, width: i32) -> (i32, i32, i32, i32) {
+        let max_width = (self.max_width as f64 / 72.0 * 2540.0).round() as i32;
+        (0, (width - max_width).max(0), 0, 0)
+    }
+
+    /// Clamp a requested page size to what the specific model can actually put on
+    /// paper (see `IW_MAX_WIDTH_PT` / `IW_HEIGHT_GRANULARITY_PT`). Floors rather
+    /// than rounds so the forced page is never taller/wider than the printable
+    /// area.
+    fn safe_page(&self, w: f32, h: f32) -> (f32, f32) {
+        let w = w.min(self.max_width);
+        let h = (h / IW_HEIGHT_GRANULARITY_PT).floor().max(1.0) * IW_HEIGHT_GRANULARITY_PT;
+        (w, h)
+    }
+
+    /// Ghostscript switches for an ImageWriter job: the page geometry the printer
+    /// has to be told about, and the `MaxBitmap` ceiling that keeps the render out
+    /// of the banded path (see [`IW_MAX_BITMAP`]).
+    fn gs_args(&self, media_pts: (f32, f32)) -> Vec<String> {
+        let (w, h) = self.safe_page(media_pts.0, media_pts.1);
+        let max = self.max_bitmap;
+        vec![
+            format!("-dDEVICEWIDTHPOINTS={w}"),
+            format!("-dDEVICEHEIGHTPOINTS={h}"),
+            "-dFIXEDMEDIA".to_string(),
+            format!("-dMaxBitmap={max}"),
+        ]
+    }
+
+    /// Returns the name of the Ghostscript device driver that should be used for this print job
+    const fn gs_device(&self, color: bool) -> &'static str {
+        match (color, self.gs_color_driver) {
+            (true, Some(driver)) => driver,
+            _ => self.gs_bw_driver,
+        }
+    }
+
+    /// Rasterises a data blob specified as type `fmt` via Ghostscript and returns the ImageWriter
+    /// command data on success.
+    async fn rasterise(&self, data: Vec<u8>, fmt: &str, media_pts: (f32, f32),
+                       color: bool, job_token: u32) -> anyhow::Result<Vec<u8>> {
+        let args = self.gs_args(media_pts);
+        gs_device_run(data, fmt, self.gs_device(color), &args, job_token).await
+    }
+
+    /// Little helper method that returns true if the paper has some printable content on it, and
+    /// false otherwise. This lets us flag Ghostscript errors to the end user rather than just
+    /// silently spitting out a page for the end user.
+    fn raster_has_ink(&self, raster: &[u8]) -> bool {
+        raster.windows(2).any(|w| w == self.ink_marker)
+    }
+}
 
 #[derive(Clone)]
 struct PrinterCaps {
-    dpi: u32,
+    vertical_dpi: u32,
+    horizontal_dpi: u32,
     color: bool,
     model: String,
     /// IPP PWG media name for the paper currently loaded.
@@ -299,17 +405,21 @@ struct PrinterCaps {
     tray_sources: Vec<String>,
     /// Which StyleWriter print path to take. Only read for StyleWriters.
     sw_family: StyleWriterFamily,
+    /// Which ImageWriter print path to take (II or LQ - the OG we can treat as a b+w IW II)
+    iw_family: ImageWriterModel,
 }
 
 impl Default for PrinterCaps {
     fn default() -> Self {
         PrinterCaps {
-            dpi: 600,
+            vertical_dpi: 600,
+            horizontal_dpi: 600,
             color: false,
             model: "Apple LaserWriter 4/600 PS".to_string(),
             media_default: "na_letter_8.5x11in".to_string(),
             tray_sources: vec!["main".into(), "manual".into()],
             sw_family: StyleWriterFamily::default(),
+            iw_family: ImageWriterModel::default(),
         }
     }
 }
@@ -328,6 +438,76 @@ impl Printer {
     /// The DDP endpoint viewed as an ADSP address (StyleWriter path).
     fn adsp_addr(&self) -> AdspAddress {
         self.addr.into()
+    }
+
+    /// Returns the unprintable margin area as a set of (left, right, top, bottom) coordinates
+    /// in hundredths of a milimetre for a given paper width.
+    ///
+    /// TODO: We do not query the margins for PostScript LaserWriters. We _really_ should
+    /// as handling Option<> here is really ugly.
+    fn margins(&self, width: i32) -> Option<(i32, i32, i32, i32)> {
+        match self.kind {
+            PrinterKind::StyleWriter => Some(stylewriter_margins_hmm(width, self.caps.sw_family)),
+            PrinterKind::ImageWriter => Some(self.iw_profile().margins(width)),
+            PrinterKind::LaserWriter => None,
+        }
+    }
+
+    /// The different possible color choices we offer per printer via IPP (exposed as IPP value `print-color-mode`)
+    fn color_modes(&self) -> &'static [&'static str] {
+        match self.kind {
+            PrinterKind::StyleWriter if self.caps.color => &["auto", "color", "monochrome", "bi-level"],
+            PrinterKind::StyleWriter => &["monochrome", "bi-level"],
+            PrinterKind::ImageWriter if self.caps.color => &["auto", "color", "monochrome"],
+            PrinterKind::ImageWriter => &["monochrome"],
+            PrinterKind::LaserWriter => &["auto", "color", "monochrome"],
+        }
+    }
+
+    /// The default color choice chosen for end users (exposed as IPP value `print-color-mode-default`)
+    fn color_mode_default(&self) -> &'static str {
+        match self.kind {
+            PrinterKind::StyleWriter | PrinterKind::ImageWriter if self.caps.color => "auto",
+            PrinterKind::StyleWriter | PrinterKind::ImageWriter | PrinterKind::LaserWriter => "monochrome",
+        }
+    }
+
+    /// The print quality options we offer (exposed as IPP value `print-quality`).
+    /// The numeric values come from IPP definitions themselves, where 3
+    /// is "draft", 4 is "normal", and 5 is "high". Its up to each driver on how they interpret these.
+    /// ImageWriter only has a single choice so we just offer "normal" for that one
+    fn qualities(&self) -> &'static [i32] {
+        match self.kind {
+            PrinterKind::LaserWriter | PrinterKind::StyleWriter => &[3, 4, 5],
+            PrinterKind::ImageWriter => &[4],
+        }
+    }
+
+    /// The number of pages per minute the printer says it offers (exposed as IPP value `pages-per-minute`).
+    /// Does not really change behaviour, but is visible to clients.
+    fn pages_per_minute(&self) -> i32 {
+        match self.kind {
+            PrinterKind::LaserWriter => 4,
+            PrinterKind::StyleWriter | PrinterKind::ImageWriter => 1,
+        }
+    }
+
+    /// The different paper media options offered for this printer (exposed as IPP value `media`).
+    fn media_supported(&self) -> Vec<&'static str> {
+        match self.kind {
+            PrinterKind::LaserWriter | PrinterKind::ImageWriter => STANDARD_MEDIA.to_vec(),
+            PrinterKind::StyleWriter => STANDARD_MEDIA
+                .iter()
+                .chain(STYLEWRITER_EXTRA_MEDIA)
+                .copied()
+                .filter(|m| fits_stylewriter_carriage(m))
+                .collect(),
+        }
+    }
+
+    /// The rendering profile. Only meaningful for an ImageWriter.
+    fn iw_profile(&self) -> &'static IwProfile {
+        IwProfile::of(self.caps.iw_family)
     }
 }
 
@@ -533,8 +713,8 @@ fn make_key(name: &str) -> String {
 #[allow(dead_code)]
 fn urf_string(caps: &PrinterCaps) -> String {
     // CP1 = sRGB profile 1 (required by AirPrint spec; CP255 is not valid).
-    // We always advertise SRGB24 so iOS sends colour jobs; ghostscript converts to mono.
-    format!("W8,SRGB24,CP1,RS{}", caps.dpi)
+    // We always advertise SRGB24 so iOS sends color jobs; ghostscript converts to mono.
+    format!("W8,SRGB24,CP1,RS{}", caps.vertical_dpi.max(caps.horizontal_dpi))
 }
 
 /// IPP endpoint key for a discovered printer: name slug + AppleTalk address,
@@ -667,11 +847,13 @@ async fn discover(
                 }
             }
             PrinterKind::ImageWriter => {
-                match query_imagewriter_caps(ddp, addr.into()).await {
+                let model = ImageWriterModel::from_nbp_type(&tuple.entity_name.entity_type.to_utf8_string())
+                    .unwrap_or_default();
+                match query_imagewriter_caps(ddp, addr.into(), model).await {
                     Ok(caps) => caps,
                     Err(e) => {
                         tracing::warn!("IPP bridge: ImageWriter caps query for '{name}' failed ({e}), using defaults");
-                        default_imagewriter_caps()
+                        PrinterCaps::from(model)
                     }
                 }
             }
@@ -722,8 +904,8 @@ async fn discover(
         }
 
         tracing::info!(
-            "IPP bridge: registered '{name}' → /ipp/{key} ({}dpi, color={}, default={})",
-            caps.dpi, caps.color, caps.media_default,
+            "IPP bridge: registered '{name}' → /ipp/{key} ({}x{}dpi, color={}, default={})",
+            caps.horizontal_dpi, caps.vertical_dpi, caps.color, caps.media_default,
         );
         current_keys.insert(key.clone());
         printers.write().await.push(Printer { name, kind, addr, key, mdns_fullname, caps });
@@ -732,27 +914,33 @@ async fn discover(
 }
 
 /// Fallback caps when an ImageWriter is discovered but its status query fails.
-/// Assume mono: a black ribbon is the common case, and printing a colour job
-/// through the colour Ghostscript device onto a black ribbon wastes a page,
-/// whereas mono on a colour ribbon still prints correctly (in black).
-fn default_imagewriter_caps() -> PrinterCaps {
-    PrinterCaps {
-        dpi: IW_DPI,
-        color: false,
-        model: "Apple ImageWriter II".to_string(),
-        media_default: "na_letter_8.5x11in".to_string(),
-        tray_sources: vec!["main".into()],
-        sw_family: StyleWriterFamily::default(),
+/// Assume mono: a black ribbon is the common case, and printing a color job
+/// through the color Ghostscript device onto a black ribbon wastes a page,
+/// whereas mono on a color ribbon still prints correctly (in black).
+impl From<ImageWriterModel> for PrinterCaps {
+    fn from(model: ImageWriterModel) -> Self {
+        let profile = IwProfile::of(model);
+
+        Self {
+            horizontal_dpi: profile.horizontal_dpi,
+            vertical_dpi: profile.vertical_dpi,
+            color: false,
+            model: model.name().to_string(),
+            media_default: "na_letter_8.5x11in".to_string(),
+            tray_sources: vec!["main".into()],
+            sw_family: StyleWriterFamily::default(),
+            iw_family: model,
+        }
     }
 }
 
 /// Query an ImageWriter's LocalTalk Option Card for the one capability it
-/// exposes: whether a colour ribbon is installed.
+/// exposes: whether a color ribbon is installed.
 ///
 /// The sheet-feeder bit deliberately does not become a second `media-source`:
 /// the feeder replaces the friction/tractor path rather than adding a
 /// selectable tray, and there is no command to choose between them.
-async fn query_imagewriter_caps(ddp: &DdpHandle, addr: AtpAddress) -> anyhow::Result<PrinterCaps> {
+async fn query_imagewriter_caps(ddp: &DdpHandle, addr: AtpAddress, model: ImageWriterModel) -> anyhow::Result<PrinterCaps> {
     let status = ImageWriter::status_of(ddp, addr).await?;
 
     tracing::info!(
@@ -765,13 +953,9 @@ async fn query_imagewriter_caps(ddp: &DdpHandle, addr: AtpAddress) -> anyhow::Re
     );
 
     Ok(PrinterCaps {
-        color: status.color_ribbon(),
-        model: if status.color_ribbon() {
-            "Apple ImageWriter II (color ribbon)".to_string()
-        } else {
-            "Apple ImageWriter II".to_string()
-        },
-        ..default_imagewriter_caps()
+        color: status.color_ribbon() && IwProfile::of(model).has_color(),
+        model: model.name().to_string(),
+        ..PrinterCaps::from(model)
     })
 }
 
@@ -796,12 +980,14 @@ async fn query_stylewriter_caps(ddp: &DdpHandle, addr: AdspAddress) -> anyhow::R
     );
 
     Ok(PrinterCaps {
-        dpi: SW_DPI,
+        vertical_dpi: SW_DPI,
+        horizontal_dpi: SW_DPI,
         color: info.color_capable(),
         model: info.model_name().to_string(),
         media_default: "na_letter_8.5x11in".to_string(),
         tray_sources: vec!["main".into()],
         sw_family,
+        iw_family: ImageWriterModel::default(),
     })
 }
 
@@ -888,7 +1074,8 @@ async fn query_printer_caps(ddp: &DdpHandle, addr: AtpAddress) -> PrinterCaps {
         if tray_sources.is_empty() { tray_sources.push("main".into()); }
 
         Ok(PrinterCaps {
-            dpi,
+            vertical_dpi: dpi,
+            horizontal_dpi: dpi,
             color,
             model: if model.is_empty() || model == "error" {
                 "LaserWriter".to_string()
@@ -936,36 +1123,6 @@ fn media_to_pts(name: &str) -> (f32, f32) {
     media_dimensions_hmm(name)
         .map(|(w, h)| (hmm_to_pt(w), hmm_to_pt(h)))
         .unwrap_or((612.0, 792.0))
-}
-
-/// Clamp a requested page size to what the ImageWriter II can actually put on
-/// paper (see `IW_MAX_WIDTH_PT` / `IW_HEIGHT_GRANULARITY_PT`). Floors rather
-/// than rounds so the forced page is never taller/wider than the printable
-/// area.
-fn imagewriter_safe_page(w: f32, h: f32) -> (f32, f32) {
-    let w = w.min(IW_MAX_WIDTH_PT);
-    let h = (h / IW_HEIGHT_GRANULARITY_PT).floor().max(1.0) * IW_HEIGHT_GRANULARITY_PT;
-    (w, h)
-}
-
-/// Whether an ImageWriter raster carries any dots at all.
-///
-/// `iwhi`/`iwhic` introduce every run of graphics with `ESC G`, and emit
-/// nothing but carriage returns and line feeds for a row with no ink, so a job
-/// without a single `ESC G` is a page the printer will feed through and eject
-/// without ever moving the head. Ghostscript reaches that state without
-/// failing: given a damaged PDF it repairs what it can, renders whatever
-/// survived and exits 0, so the empty page is otherwise indistinguishable from
-/// a successful job until the paper comes out.
-fn imagewriter_raster_has_ink(raster: &[u8]) -> bool {
-    raster.windows(2).any(|w| w == [0x1B, b'G'])
-}
-
-/// `iwhic` is the colour twin of `iwhi`, driving the four-band colour ribbon.
-/// Mono jobs stay on `iwhi` even with a colour ribbon fitted, where they strike
-/// the ribbon's black band directly instead of laying down a composite.
-fn imagewriter_gs_device(color: bool) -> &'static str {
-    if color { "iwhic" } else { "iwhi" }
 }
 
 fn ipp_bytes(resp: IppRequestResponse) -> axum::response::Response {
@@ -1149,21 +1306,21 @@ async fn handle_ipp(
             match printer.kind {
                 PrinterKind::LaserWriter => {
                     let addr: AtpAddress = printer.addr.into();
-                    let dpi = printer.caps.dpi;
+                    let dpi = printer.caps.horizontal_dpi;
                     tokio::spawn(async move {
                         let _active_guard = active_guard;
                         job.lock().await.state_message = "Rasterizing".to_string();
-                        let (ps, page_count) = match rasterize_to_ps(doc, &fmt, &tray, dpi, job_id).await {
+                        let (ps, page_count) = match rasterise_to_ps(doc, &fmt, &tray, dpi, job_id).await {
                             Ok(r) => r,
                             Err(e) => {
-                                tracing::error!("IPP: rasterize failed: {e}");
+                                tracing::error!("IPP: rasterise failed: {e}");
                                 let mut j = job.lock().await;
                                 j.state = JobState::Aborted;
-                                j.state_message = format!("Rasterize failed: {e}");
+                                j.state_message = format!("rasterise failed: {e}");
                                 return;
                             }
                         };
-                        tracing::info!("IPP: rasterized {page_count} page(s) to {} bytes PS", ps.len());
+                        tracing::info!("IPP: rasterised {page_count} page(s) to {} bytes PS", ps.len());
                         job.lock().await.state_message = "Waiting for printer".to_string();
                         let _pap_guard = job_lock.lock().await;
                         job.lock().await.state_message = "Printing".to_string();
@@ -1216,8 +1373,10 @@ async fn handle_ipp(
                     let media_pts = job_media_pts(&parsed, &printer.caps.media_default);
                     let wants_color = job_color_mode(&parsed).as_deref() != Some("monochrome");
                     let caps_color = printer.caps.color;
+                    let profile = printer.iw_profile();
                     tracing::info!(
-                        "IPP: ImageWriter job {job_id}: media={media_pts:?}pt wants_color={wants_color}"
+                        "IPP: ImageWriter job {job_id}: model={:?} media={media_pts:?}pt wants_color={wants_color}",
+                        printer.caps.iw_family,
                     );
                     tokio::spawn(async move {
                         let _active_guard = active_guard;
@@ -1227,7 +1386,7 @@ async fn handle_ipp(
 
                         // The ribbon can be swapped between discovery and now, and
                         // the status call needs no connection, so ask again rather
-                        // than rasterize for a ribbon that has since changed.
+                        // than rasterise for a ribbon that has since changed.
                         let color = match status.read().await {
                             // Off line counts as well as out of paper. A
                             // deselected printer will not print, so the job
@@ -1249,19 +1408,19 @@ async fn handle_ipp(
                                 wants_color && caps_color
                             }
                         };
-                        job.lock().await.state_message = "Rasterizing".to_string();
-                        let raster = match rasterize_for_imagewriter(doc, &fmt, media_pts, color, job_id).await {
+                        job.lock().await.state_message = "Rasterising".to_string();
+                        let raster = match profile.rasterise(doc, &fmt, media_pts, color, job_id).await {
                             Ok(r) => r,
                             Err(e) => {
-                                tracing::error!("IPP: ImageWriter rasterize failed: {e}");
+                                tracing::error!("IPP: ImageWriter rasterise failed: {e}");
                                 let mut j = job.lock().await;
                                 j.state = JobState::Aborted;
-                                j.state_message = format!("Rasterize failed: {e}");
+                                j.state_message = format!("rasterise failed: {e}");
                                 return;
                             }
                         };
-                        tracing::info!("IPP: rasterized ImageWriter job {job_id} to {} bytes", raster.len());
-                        if !imagewriter_raster_has_ink(&raster) {
+                        tracing::info!("IPP: rasterised ImageWriter job {job_id} to {} bytes", raster.len());
+                        if !profile.raster_has_ink(&raster) {
                             let msg = format!(
                                 "Ghostscript rendered a blank page ({} bytes, no dot data)",
                                 raster.len()
@@ -1389,26 +1548,9 @@ fn printer_attributes(printer: &Printer, req_id: i32) -> axum::response::Respons
     let uri = format!("ipp://localhost:8631/ipp/{}", printer.key);
     let caps = &printer.caps;
 
-    // A StyleWriter with a black cartridge, or an ImageWriter with a black
-    // ribbon, really is monochrome-only; the LaserWriter path always accepts
-    // color input (ghostscript converts).
-    let color_modes: &[&str] = match printer.kind {
-        PrinterKind::StyleWriter if !caps.color => &["monochrome", "bi-level"],
-        PrinterKind::StyleWriter => &["auto", "color", "monochrome", "bi-level"],
-        PrinterKind::ImageWriter if !caps.color => &["monochrome"],
-        _ => &["auto", "color", "monochrome"],
-    };
-    let color_mode_default = match printer.kind {
-        PrinterKind::StyleWriter | PrinterKind::ImageWriter if caps.color => "auto",
-        _ => "monochrome",
-    };
-    // StyleWriter quality maps to the printer's own quality command
-    // (draft/normal/best). `iwhi` doesn't distinguish quality tiers at all,
-    // so ImageWriter only offers Normal.
-    let qualities: &[i32] = match printer.kind {
-        PrinterKind::LaserWriter | PrinterKind::StyleWriter => &[3, 4, 5],
-        PrinterKind::ImageWriter => &[4],
-    };
+    let color_modes = printer.color_modes();
+    let color_mode_default = printer.color_mode_default();
+    let qualities = printer.qualities();
 
     let mut add = |name: &str, val: IppValue| {
         if let Ok(a) = IppAttribute::with_name(name, val) {
@@ -1453,13 +1595,7 @@ fn printer_attributes(printer: &Printer, req_id: i32) -> axum::response::Respons
             .collect();
         add("output-mode-supported", IppValue::Array(modes));
     }
-    add("pages-per-minute", IppValue::Integer(
-        match printer.kind {
-            PrinterKind::LaserWriter => 8,
-            PrinterKind::StyleWriter => 1,
-            PrinterKind::ImageWriter => 1,
-        },
-    ));
+    add("pages-per-minute", IppValue::Integer(printer.pages_per_minute()));
     add("pdf-k-octets-supported", IppValue::RangeOfInteger { min: 1, max: 65535 });
     add("jpeg-k-octets-supported", IppValue::RangeOfInteger { min: 1, max: 65535 });
     add("printer-state", IppValue::Enum(3)); // idle
@@ -1503,22 +1639,18 @@ fn printer_attributes(printer: &Printer, req_id: i32) -> axum::response::Respons
     }
 
     add("printer-resolution-default", IppValue::Resolution {
-        cross_feed: caps.dpi as i32,
-        feed: caps.dpi as i32,
+        cross_feed: caps.horizontal_dpi as i32,
+        feed: caps.vertical_dpi as i32,
         units: 3, // dots per inch
     });
     add("printer-resolution-supported", IppValue::Resolution {
-        cross_feed: caps.dpi as i32,
-        feed: caps.dpi as i32,
+        cross_feed: caps.horizontal_dpi as i32,
+        feed: caps.vertical_dpi as i32,
         units: 3,
     });
 
     {
-        let mut media: Vec<&str> = STANDARD_MEDIA.to_vec();
-        if printer.kind == PrinterKind::StyleWriter {
-            media.extend_from_slice(STYLEWRITER_EXTRA_MEDIA);
-            media.retain(|m| fits_stylewriter_carriage(m));
-        }
+        let media = printer.media_supported();
         let vals: Vec<IppValue> = media.iter().copied()
             .filter_map(|m| m.try_into().ok())
             .map(IppValue::Keyword)
@@ -1530,16 +1662,10 @@ fn printer_attributes(printer: &Printer, req_id: i32) -> axum::response::Respons
         if !size_vals.is_empty() {
             add("media-size-supported", IppValue::Array(size_vals));
         }
-        let col_vals: Vec<IppValue> = dims.iter().filter_map(|&(w, h)| {
-            let margins = match printer.kind {
-                PrinterKind::StyleWriter => Some(stylewriter_margins_hmm(w, printer.caps.sw_family)),
-                PrinterKind::ImageWriter => Some(imagewriter_margins_hmm(w)),
-                // LaserWriters aren't cropped by this bridge, so their margins
-                // aren't known here and are left unset.
-                _ => None,
-            };
-            media_col_entry(w, h, margins)
-        }).collect();
+        let col_vals: Vec<IppValue> = dims
+            .iter()
+            .filter_map(|&(w, h)| media_col_entry(w, h, printer.margins(w)))
+            .collect();
         if !col_vals.is_empty() {
             add("media-col-database", IppValue::Array(col_vals));
         }
@@ -1559,8 +1685,8 @@ fn printer_attributes(printer: &Printer, req_id: i32) -> axum::response::Respons
         add("media-source-default", IppValue::Keyword(k));
     }
 
-    // Colour capability: the bridge converts via ghostscript so we always accept
-    // colour input, but report whether the physical device produces colour output.
+    // Color capability: the bridge converts via ghostscript so we always accept
+    // color input, but report whether the physical device produces color output.
     add("color-supported", IppValue::Boolean(caps.color));
 
     // RFC 8011 required job-template attributes.
@@ -1785,7 +1911,7 @@ fn job_user_name(parsed: &IppRequestResponse) -> Option<String> {
         })
 }
 
-/// Convert `image/urf` to a format gs can rasterize.
+/// Convert `image/urf` to a format gs can rasterise.
 /// On macOS uses `sips` to produce PDF; on Linux uses `ippeveps` to produce PostScript.
 /// Both outputs are accepted by the gs pbmraw call downstream.
 async fn urf_to_rasterizable(data: Vec<u8>, job_token: u32) -> anyhow::Result<Vec<u8>> {
@@ -1827,7 +1953,7 @@ async fn urf_to_rasterizable(data: Vec<u8>, job_token: u32) -> anyhow::Result<Ve
         Ok(output.stdout)
     };
 
-    // URF conversion is not supported on Windows; the magic-byte sniff in rasterize_to_ps
+    // URF conversion is not supported on Windows; the magic-byte sniff in rasterise_to_ps
     // should never reach here because URF is not advertised in the mDNS record on Windows,
     // but guard against it explicitly.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1967,7 +2093,7 @@ pub fn gs_probe() -> bool {
     find_gs().is_some()
 }
 
-/// Rasterize a PDF/PS/URF document with Ghostscript to a raw raster device
+/// rasterise a PDF/PS/URF document with Ghostscript to a raw raster device
 /// (`pbmraw`, `ppmraw`, …) at `dpi`, returning the concatenated raw pages.
 async fn gs_raster(data: Vec<u8>, fmt: &str, device: &str, dpi: u32, job_token: u32) -> anyhow::Result<Vec<u8>> {
     gs_device_run(data, fmt, device, &[format!("-r{dpi}")], job_token).await
@@ -2053,7 +2179,7 @@ async fn gs_device_run(
 }
 
 // gs pbmraw → per-page PS Level-2 image; most reliable path for classic LaserWriter firmware.
-async fn rasterize_to_ps(data: Vec<u8>, fmt: &str, tray_source: &str, dpi: u32, job_token: u32) -> anyhow::Result<(Vec<u8>, usize)> {
+async fn rasterise_to_ps(data: Vec<u8>, fmt: &str, tray_source: &str, dpi: u32, job_token: u32) -> anyhow::Result<(Vec<u8>, usize)> {
     if fmt == "application/postscript" || fmt == "application/vnd.cups-postscript" {
         let page_count = data.windows(7).filter(|w| *w == b"%%Page:").count().max(1);
         // The client's own PostScript never encodes IPP-level tray choice
@@ -2075,38 +2201,9 @@ async fn rasterize_to_ps(data: Vec<u8>, fmt: &str, tray_source: &str, dpi: u32, 
     Ok((build_ps_raster(&pages, dpi, tray_source), page_count))
 }
 
-/// Rasterize directly to raw ImageWriter II command bytes via Ghostscript's
-/// `iwhi`/`iwhic` device, forcing the page to `media_pts` (clamped by
-/// `imagewriter_safe_page`). Unlike LaserWriter/StyleWriter there's no
-/// PS-passthrough shortcut: the printer has no interpreter of its own, so
-/// everything goes through `gs` whatever the incoming document format.
-async fn rasterize_for_imagewriter(
-    data: Vec<u8>,
-    fmt: &str,
-    media_pts: (f32, f32),
-    color: bool,
-    job_token: u32,
-) -> anyhow::Result<Vec<u8>> {
-    let args = imagewriter_gs_args(media_pts);
-    gs_device_run(data, fmt, imagewriter_gs_device(color), &args, job_token).await
-}
-
-/// Ghostscript switches for an ImageWriter job: the page geometry the printer
-/// has to be told about, and the `MaxBitmap` ceiling that keeps the render out
-/// of the banded path (see [`IW_MAX_BITMAP`]).
-fn imagewriter_gs_args(media_pts: (f32, f32)) -> Vec<String> {
-    let (w, h) = imagewriter_safe_page(media_pts.0, media_pts.1);
-    vec![
-        format!("-dDEVICEWIDTHPOINTS={w}"),
-        format!("-dDEVICEHEIGHTPOINTS={h}"),
-        "-dFIXEDMEDIA".to_string(),
-        format!("-dMaxBitmap={IW_MAX_BITMAP}"),
-    ]
-}
-
-/// Rasterize a document for the StyleWriter at 360 dpi, in the depth the job
+/// rasterise a document for the StyleWriter at 360 dpi, in the depth the job
 /// renders in, and crop each page to the family's printable window.
-async fn rasterize_for_stylewriter(
+async fn rasterise_for_stylewriter(
     data: Vec<u8>,
     fmt: &str,
     family: StyleWriterFamily,
@@ -2246,7 +2343,7 @@ async fn print_stylewriter_job(
     }
 }
 
-/// Full StyleWriter job pipeline. Rasterize, queue behind any job already
+/// Full StyleWriter job pipeline. rasterise, queue behind any job already
 /// printing (per-printer lock), then print it.
 #[allow(clippy::too_many_arguments)]
 async fn run_stylewriter_job(
@@ -2264,17 +2361,17 @@ async fn run_stylewriter_job(
     _active_guard: PrintingGuard,
 ) {
     job.lock().await.state_message = "Rasterizing".to_string();
-    let pages = match rasterize_for_stylewriter(doc, &fmt, family, options.rendering, job_id).await {
+    let pages = match rasterise_for_stylewriter(doc, &fmt, family, options.rendering, job_id).await {
         Ok(p) => p,
         Err(e) => {
-            tracing::error!("IPP: StyleWriter job {job_id} rasterize failed: {e}");
+            tracing::error!("IPP: StyleWriter job {job_id} rasterise failed: {e}");
             let mut j = job.lock().await;
             j.state = JobState::Aborted;
-            j.state_message = format!("Rasterize failed: {e}");
+            j.state_message = format!("rasterise failed: {e}");
             return;
         }
     };
-    tracing::info!("IPP: StyleWriter job {job_id}: {} page(s) rasterized", pages.len());
+    tracing::info!("IPP: StyleWriter job {job_id}: {} page(s) rasterised", pages.len());
 
     job.lock().await.state_message = "Waiting for printer".to_string();
     let _guard = job_lock.lock().await;
@@ -2445,7 +2542,7 @@ fn tray_setpagedevice(tray_source: &str) -> Option<&'static str> {
 /// Insert a tray-selecting `setpagedevice` call ahead of the first page of a
 /// pass-through PostScript job, so IPP media-source selection still applies
 /// when the document is a native PS job forwarded to the printer's own
-/// interpreter rather than rasterized by us.
+/// interpreter rather than rasterised by us.
 fn inject_ps_setup(data: Vec<u8>, cmd: &str) -> Vec<u8> {
     let needle = b"%%Page:";
     if let Some(pos) = data.windows(needle.len()).position(|w| w == needle) {
@@ -2482,7 +2579,7 @@ fn inject_ps_setup(data: Vec<u8>, cmd: &str) -> Vec<u8> {
     }
 }
 
-/// Assemble a multi-page PS document from rasterized PBM pages.
+/// Assemble a multi-page PS document from rasterised PBM pages.
 fn build_ps_raster(pages: &[(u32, u32, Vec<u8>)], dpi: u32, tray_source: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let _ = writeln!(out, "%!PS-Adobe-3.0");
@@ -2622,48 +2719,51 @@ mod tests {
 
     #[test]
     fn test_imagewriter_safe_page_clamps_and_floors() {
+        let ii = IwProfile::of(ImageWriterModel::II);
         // Width is clamped to the 8in the head can reach, not to the width of
         // the paper: Letter and A4 are both wider than the printable area, and
         // rendering to the full sheet drops their right edge at the printer.
-        assert_eq!(imagewriter_safe_page(700.0, 792.0), (576.0, 792.0));
-        assert_eq!(imagewriter_safe_page(612.0, 792.0), (576.0, 792.0)); // Letter
-        assert_eq!(imagewriter_safe_page(595.0, 842.0), (576.0, 840.0)); // A4
+        assert_eq!(ii.safe_page(700.0, 792.0), (576.0, 792.0));
+        assert_eq!(ii.safe_page(612.0, 792.0), (576.0, 792.0)); // Letter
+        assert_eq!(ii.safe_page(595.0, 842.0), (576.0, 840.0)); // A4
         // Paper narrower than the head's travel is left alone.
-        assert_eq!(imagewriter_safe_page(279.0, 540.0), (279.0, 528.0)); // Monarch
+        assert_eq!(ii.safe_page(279.0, 540.0), (279.0, 528.0)); // Monarch
         // Height not a multiple of 24pt gets floored to one, or the `iwhi`
         // device's band-buffer sizing crashes.
-        assert_eq!(imagewriter_safe_page(576.0, 792.0), (576.0, 792.0)); // already exact
+        assert_eq!(ii.safe_page(576.0, 792.0), (576.0, 792.0)); // already exact
     }
 
     /// Advertising zero margins makes the ImageWriter look borderless, so
     /// clients lay content into the half-inch the head cannot reach.
     #[test]
     fn test_imagewriter_margins_cover_the_unreachable_right_strip() {
+        let ii = IwProfile::of(ImageWriterModel::II);
         // Letter: 8.5in paper, 8in of travel, so 0.5in (1270 hmm) is unprintable.
-        assert_eq!(imagewriter_margins_hmm(21590), (0, 1270, 0, 0));
+        assert_eq!(ii.margins(21590), (0, 1270, 0, 0));
         // A4 is narrower, so it loses less.
-        assert_eq!(imagewriter_margins_hmm(21000), (0, 680, 0, 0));
+        assert_eq!(ii.margins(21000), (0, 680, 0, 0));
         // Paper inside the head's travel has no unprintable strip at all.
-        assert_eq!(imagewriter_margins_hmm(13970), (0, 0, 0, 0));
+        assert_eq!(ii.margins(13970), (0, 0, 0, 0));
         // The left edge is always reachable: the head parks at column 0.
         for w in [21590, 21000, 13970] {
-            assert_eq!(imagewriter_margins_hmm(w).0, 0, "left margin is always 0");
+            assert_eq!(ii.margins(w).0, 0, "left margin is always 0");
         }
     }
 
-    /// Picking the mono device for a colour job is silent: `iwhi` prints the
-    /// page in black and looks like a printer that just ignores colour.
+    /// Picking the mono device for a color job is silent: `iwhi` prints the
+    /// page in black and looks like a printer that just ignores color.
     #[test]
     fn test_imagewriter_gs_device_picks_color_twin() {
-        assert_eq!(imagewriter_gs_device(false), "iwhi");
-        assert_eq!(imagewriter_gs_device(true), "iwhic");
+        let ii = IwProfile::of(ImageWriterModel::II);
+        assert_eq!(ii.gs_device(false), "iwhi");
+        assert_eq!(ii.gs_device(true), "iwhic");
     }
 
     /// Losing the `MaxBitmap` ceiling costs nothing visible until someone
     /// prints a page with transparency on it, which then comes out blank.
     #[test]
     fn test_imagewriter_gs_args_force_page_and_lift_max_bitmap() {
-        let args = imagewriter_gs_args((595.0, 842.0));
+        let args = IwProfile::of(ImageWriterModel::II).gs_args((595.0, 842.0));
         assert!(args.contains(&"-dDEVICEWIDTHPOINTS=576".to_string())); // clamped to 8in
         assert!(args.contains(&"-dDEVICEHEIGHTPOINTS=840".to_string())); // floored to 24pt
         assert!(args.contains(&"-dFIXEDMEDIA".to_string()));
@@ -2682,14 +2782,15 @@ mod tests {
     /// completes, and ejects paper the head never touched.
     #[test]
     fn test_imagewriter_raster_has_ink_spots_a_blank_page() {
+        let ii = IwProfile::of(ImageWriterModel::II);
         // Line spacing and feeds only, as `iwhi` emits for a page with no ink.
         let blank = b"\x1b<\x1bT16\x1bP\x1bT01\n\x1bT15\r\n\x1bT01\n\x0c";
-        assert!(!imagewriter_raster_has_ink(blank));
+        assert!(!ii.raster_has_ink(blank));
 
         // The same, with one row of dots: `ESC G`, a four-digit byte count,
         // then the column data.
         let inked = b"\x1b<\x1bT16\x1bP\x1bT01\n\x1bG0003\xff\xff\xff\r\n\x0c";
-        assert!(imagewriter_raster_has_ink(inked));
+        assert!(ii.raster_has_ink(inked));
     }
 
     /// Build a PrintJob request carrying one job attribute.
