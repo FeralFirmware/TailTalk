@@ -26,10 +26,6 @@ pub const ATP_MAX_DATA_PER_PACKET: usize = 578;
 // Type aliases for complex channel types
 type AtpResponseChannel = oneshot::Sender<Result<(Vec<u8>, [u8; 4]), io::Error>>;
 
-
-
-
-
 // Helper struct since DdpAddress might be ambiguous if not imported carefully
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct AtpAddress {
@@ -60,9 +56,6 @@ impl From<AtpAddress> for crate::ddp::DdpAddress {
     }
 }
 
-impl AtpAddress {
-}
-
 #[derive(Debug)]
 pub struct AtpSendRequest {
     pub address: AtpAddress,
@@ -85,7 +78,6 @@ pub struct AtpSendResponse {
     pub packets: Vec<AtpResponse>,
 }
 
-
 /// A fire-and-forget ALO (at-least-once) packet — no pending transaction is registered
 /// and no response is waited on. Any response that arrives will be silently discarded.
 /// Used for ASP tickles.
@@ -101,6 +93,7 @@ pub enum AtpCommand {
     SendAlo(AtpSendAlo),
 }
 
+#[derive(Debug)]
 pub struct AtpReceivedRequest {
     pub transaction_id: u16,
     pub source: AtpAddress,

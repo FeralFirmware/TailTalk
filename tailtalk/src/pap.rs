@@ -1,4 +1,4 @@
-use crate::atp::{Atp, AtpAddress, AtpRequestor, AtpResponder};
+use crate::atp::{Atp, AtpAddress, AtpReceivedRequest, AtpRequestor, AtpResponder};
 use crate::ddp::DdpHandle;
 use anyhow::{Result, anyhow};
 use std::future::Future;
@@ -32,6 +32,9 @@ fn next_pap_seq(seq: u16) -> u16 {
 }
 
 const PAP_READ_IDLE_ANSWER: Duration = Duration::from_secs(2);
+
+/// How long [`PapClient::connect`] keeps trying to open a connection.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A reply we sent, kept so an identical retransmit gets the identical answer.
 type CachedReply = (u16, [u8; 4], Vec<u8>);
@@ -82,6 +85,13 @@ pub struct PapClient {
     /// Overall deadline for a single [`read_response`](Self::read_response) call.
     /// Defaults to 60 s; `None` waits indefinitely for the printer's EOF.
     pub response_timeout: Option<Duration>,
+    /// Cached responses by us that were for a SendData request sent to us. These
+    /// are held so that if a retransmit request comes in we resend the exact same
+    /// data as before.
+    reply_cache: std::collections::VecDeque<CachedReply>,
+    /// A data pull that arrived after a write without EOF had run out of
+    /// data. The next write answers it first.
+    pending_pull: Option<AtpReceivedRequest>,
 }
 
 impl PapClient {
@@ -97,11 +107,30 @@ impl PapClient {
             chunk_size: None,
             max_response_bytes: PAP_DEFAULT_MAX_RESPONSE_BYTES,
             response_timeout: Some(Duration::from_secs(60)),
+            reply_cache: std::collections::VecDeque::with_capacity(PAP_REPLY_CACHE_LEN),
+            pending_pull: None,
+        }
+    }
+
+    /// Drops our internal reply cache and any pending pull request.
+    fn reset_write_state(&mut self) {
+        self.reply_cache.clear();
+        self.pending_pull = None;
+    }
+
+    /// Returns the next saved SendData request from the printer, if any.
+    async fn next_request(
+        pending: &mut Option<AtpReceivedRequest>,
+        responder: &mut AtpResponder,
+    ) -> Option<AtpReceivedRequest> {
+        match pending.take() {
+            Some(req) => Some(req),
+            None => responder.next().await,
         }
     }
 
     pub async fn connect(&mut self, address: AtpAddress) -> Result<()> {
-        self.connect_with_timeout(address, Duration::from_secs(60)).await
+        self.connect_with_timeout(address, CONNECT_TIMEOUT).await
     }
 
     /// Per PAP spec, retry every 2 seconds on a non-zero result code (server busy).
@@ -169,6 +198,7 @@ impl PapClient {
                 socket_number: server_socket,
             };
             self.read_seq = 1;
+            self.reset_write_state();
 
             tracing::info!("PAP connected! ID={}, Quantum={}", self.connection_id, self.flow_quantum);
             return Ok(());
@@ -176,34 +206,44 @@ impl PapClient {
     }
 
     pub async fn print(&mut self, data: &[u8]) -> Result<()> {
-        self.print_stream(std::io::Cursor::new(data)).await
+        self.write(data, true).await
     }
 
-    /// Stream `source` to the printer.  Call [`read_response`] afterwards to
-    /// collect any printer stdout output (errors, page stats) buffered until job end.
-    pub async fn print_stream<R: AsyncRead + Unpin>(&mut self, mut source: R) -> Result<()> {
-        tracing::info!("PAP: Starting streaming print job");
+    /// Stream `source` to the printer as a whole job, ending with EOF. Call
+    /// [`read_response`](Self::read_response) afterwards to collect any printer stdout output
+    /// (errors, page stats) buffered until job end.
+    pub async fn print_stream<R: AsyncRead + Unpin>(&mut self, source: R) -> Result<()> {
+        self.write_stream(source, true).await
+    }
+
+    /// Like [`write_stream`](Self::write_stream), for data already in memory.
+    pub async fn write(&mut self, data: &[u8], eof: bool) -> Result<()> {
+        self.write_stream(std::io::Cursor::new(data), eof).await
+    }
+
+    /// Streams the supplied data source continually toward the printer until it runs out.
+    ///
+    /// PAP is a pull architecture, so the print server is entirely in charge of how fast it
+    /// wants to get data from us. It will issue a SendData request towards us, we respond
+    /// with bytes from `source`, then wait for the next request to come in. Once the stream
+    /// runs out of data we will optionally send the final data packet with an EOF flag set
+    /// if `eof` is set to true.
+    pub async fn write_stream<R: AsyncRead + Unpin>(&mut self, mut source: R, eof: bool) -> Result<()> {
+        tracing::info!("PAP: Starting streaming write (eof={eof})");
 
         let mut last_activity = tokio::time::Instant::now();
         let mut tickle_interval = interval(Duration::from_secs(30));
-        tickle_interval.tick().await; // skip the immediate first tick
+        tickle_interval.tick().await;
 
-        // Once EOF is sent the job is delivered; all that remains is draining SendData
-        // requests the printer already had in flight, each of which holds an XO slot open
-        // until answered. `drain_deadline` bounds that wait so we never sit through the
-        // 30-s Tickle cycle for a printer that has nothing more to send.
+        // After we send our EOF the job is effectively complete. This drain deadline is
+        // to ensure we continue answering SendData requests the printer may have already
+        // had in flight towards us. This is to avoid a stall on some PostScript LaserWriters
+        // which get grumpy if we ignore them.
         let mut drain_deadline: Option<tokio::time::Instant> = None;
-
-        // A retransmit must get the byte-identical reply, never fresh source bytes:
-        // answering a duplicate with new data silently drops a chunk of the job. The
-        // printer may have up to `flow_quantum` (max 8) requests outstanding, so keep
-        // more than just the most recent reply.
-        let mut reply_cache: std::collections::VecDeque<CachedReply> =
-            std::collections::VecDeque::with_capacity(PAP_REPLY_CACHE_LEN);
 
         loop {
             tokio::select! {
-                maybe_req = self.atp_responder.next() => {
+                maybe_req = Self::next_request(&mut self.pending_pull, &mut self.atp_responder) => {
                     let Some(req) = maybe_req else {
                         return Err(anyhow!("ATP responder closed unexpectedly"));
                     };
@@ -224,10 +264,9 @@ impl PapClient {
                             // A sequence number we have already answered is a retransmit
                             // (our reply was lost). Replay the identical bytes, since reading
                             // fresh ones from `source` would silently drop a chunk of the
-                            // job. Cache membership is the test rather than an ordering
-                            // comparison, so this stays correct across the 65535→1 wrap.
+                            // job.
                             if seq_num != 0
-                                && let Some((_, ub, chunk)) = cached_reply(&reply_cache, seq_num)
+                                && let Some((_, ub, chunk)) = cached_reply(&self.reply_cache, seq_num)
                             {
                                 let _ = req
                                     .send_response_chunked(chunk, *ub, PAP_MAX_DATA_PER_PACKET)
@@ -251,21 +290,28 @@ impl PapClient {
                                 buf
                             };
 
-                            let eof = buf.is_empty();
+                            // Out of data with no EOF wanted: hold this pull for the
+                            // next write rather than ending the job.
+                            if buf.is_empty() && drain_deadline.is_none() && !eof {
+                                self.pending_pull = Some(req);
+                                return Ok(());
+                            }
+
+                            let last = buf.is_empty();
                             let pap_resp = PapPacket {
                                 connection_id: self.connection_id,
                                 function: PapFunction::Data,
                                 sequence_num: seq_num,
-                                eof,
+                                eof: last,
                                 data: &buf,
                             };
                             let (user_bytes, chunk_data) = pap_resp.to_atp_parts();
                             req.send_response_chunked(chunk_data, user_bytes, PAP_MAX_DATA_PER_PACKET).await?;
                             if seq_num != 0 {
-                                remember_reply(&mut reply_cache, seq_num, user_bytes, chunk_data.to_vec());
+                                remember_reply(&mut self.reply_cache, seq_num, user_bytes, chunk_data.to_vec());
                             }
 
-                            match (eof, drain_deadline) {
+                            match (last, drain_deadline) {
                                 // First EOF: the job is delivered. Give the printer a brief
                                 // window to drain anything already in flight, then finish.
                                 (true, None) => {
@@ -274,14 +320,16 @@ impl PapClient {
                                         Some(tokio::time::Instant::now() + Duration::from_millis(500));
                                 }
                                 // Answered an in-flight request after EOF; nothing left to drain.
-                                (_, Some(_)) => return Ok(()),
+                                (_, Some(_)) => {
+                                    self.reply_cache.clear();
+                                    return Ok(());
+                                }
                                 (false, None) => {}
                             }
                         }
                         PapFunction::Tickle => {
+                            // We should probably do _something_ with this eventually..
                             tracing::debug!("PAP: Received Tickle from printer");
-                            // A Tickle is not a SendData, so it says nothing about whether the
-                            // printer still has requests in flight. Let `drain_deadline` decide.
                         }
                         PapFunction::CloseConn => {
                             let reply = PapPacket {
@@ -294,6 +342,7 @@ impl PapClient {
                             let (ub, d) = reply.to_atp_parts();
                             let _ = req.send_response(d, ub).await;
                             if drain_deadline.is_some() {
+                                self.reply_cache.clear();
                                 return Ok(());
                             }
                             return Err(anyhow!("Printer closed the connection before the job completed"));
@@ -327,6 +376,7 @@ impl PapClient {
                 } => {
                     // Nothing further arrived after EOF, so the printer had no requests
                     // left in flight and the job is done.
+                    self.reply_cache.clear();
                     return Ok(());
                 }
             }
@@ -351,27 +401,10 @@ impl PapClient {
         let mut response = Vec::new();
 
         loop {
-            let pkt = PapPacket {
-                connection_id: self.connection_id,
-                function: PapFunction::SendData,
-                sequence_num: self.read_seq,
-                eof: false,
-                data: &[],
-            };
-            let (ub, d) = pkt.to_atp_parts();
-            let (resp_data, resp_ub) = self.atp_requestor
-                .send_request(self.server_addr, ub, d.to_vec())
-                .await?;
-            let data_pkt = PapPacket::parse_from_atp(resp_ub, &resp_data)?;
+            let (data, eof) = self.read_one().await?;
 
-            if data_pkt.function != PapFunction::Data {
-                return Err(anyhow!("Expected PAP Data response, got {:?}", data_pkt.function));
-            }
-
-            self.read_seq = next_pap_seq(self.read_seq);
-
-            response.extend_from_slice(data_pkt.data);
-            if data_pkt.eof {
+            response.extend_from_slice(&data);
+            if eof {
                 break;
             }
 
@@ -386,7 +419,34 @@ impl PapClient {
         Ok(response)
     }
 
+    /// Issues one SendData request to the printer and returns its data response (if any) and whether or
+    /// not it set the EOF flag in its response to us.
+    pub async fn read_one(&mut self) -> Result<(Vec<u8>, bool)> {
+        let pkt = PapPacket {
+            connection_id: self.connection_id,
+            function: PapFunction::SendData,
+            sequence_num: self.read_seq,
+            eof: false,
+            data: &[],
+        };
+        let (ub, d) = pkt.to_atp_parts();
+        let (resp_data, resp_ub) = self.atp_requestor
+            .send_request(self.server_addr, ub, d.to_vec())
+            .await?;
+        let data_pkt = PapPacket::parse_from_atp(resp_ub, &resp_data)?;
+
+        if data_pkt.function != PapFunction::Data {
+            return Err(anyhow!("Expected PAP Data response, got {:?}", data_pkt.function));
+        }
+
+        self.read_seq = next_pap_seq(self.read_seq);
+
+        Ok((data_pkt.data.to_owned(), data_pkt.eof))
+    }
+
     pub async fn close(&mut self) -> Result<()> {
+        // A held pull goes unanswered; the printer drops it on CloseConn.
+        self.reset_write_state();
         let close_pkt = PapPacket {
             connection_id: self.connection_id,
             function: PapFunction::CloseConn,
