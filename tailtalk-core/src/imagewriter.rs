@@ -114,6 +114,7 @@ pub enum ImageWriterEvent {
     NbpTypeChanged(&'static str),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SheetFeeder {
     II,
     LQ {
@@ -124,7 +125,19 @@ pub enum SheetFeeder {
     }
 }
 
-#[derive(Default)]
+impl SheetFeeder {
+    /// Number of paper bins this sheet feeder has installed
+    pub const fn bins(&self) -> u8 {
+        match self { Self::II => 1, Self::LQ { bins, .. } => *bins }
+    }
+
+    /// Whether or not the envelope attachment is installed (only valid for the LQ)
+    pub const fn envelope(&self) -> bool {
+        matches!(self, Self::LQ { envelope: true, .. })
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageWriterII {
     /// Whether or not a sheet feeder is installed. No options unlike the LQ
     sheet_feeder: Option<SheetFeeder>,
@@ -132,7 +145,7 @@ pub struct ImageWriterII {
     colour_ribbon: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageWriterLQ {
     /// Whether or not a sheet feeder is installed, and if so what options it has
     sheet_feeder: Option<SheetFeeder>,
@@ -142,6 +155,7 @@ pub struct ImageWriterLQ {
     pull_tractor: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageWriterModel {
     ImageWriter,
     ImageWriterII(ImageWriterII),
@@ -203,12 +217,21 @@ impl ImageWriterModel {
         }
     }
 
-    /// Returns true if a sheet feeder is currently installed
-    pub fn sheet_feeder(&self) -> bool {
+    /// Returns the sheet feeder option, if present
+    pub fn sheet_feeder(&self) -> Option<SheetFeeder> {
         match self {
-            ImageWriterModel::ImageWriter => false,
-            ImageWriterModel::ImageWriterII(iw) => iw.sheet_feeder.is_some(),
-            ImageWriterModel::ImageWriterLQ(lq) => lq.sheet_feeder.is_some(),
+            ImageWriterModel::ImageWriter => None,
+            ImageWriterModel::ImageWriterII(iw) => iw.sheet_feeder,
+            ImageWriterModel::ImageWriterLQ(lq) => lq.sheet_feeder,
+        }
+    }
+
+    /// Returns true if the pull tractor is currently enabled (Present on the OG and II, but only
+    /// queryable on the LQ. Returns false for all non-LQ models)
+    pub fn pull_tractor(&self) -> bool {
+        match self {
+            ImageWriterModel::ImageWriterLQ(lq) => lq.pull_tractor,
+            _ => false
         }
     }
 
@@ -267,7 +290,7 @@ impl ImageWriterRole {
                 if model.colour_ribbon() {
                     w |= STATUS_COLOUR_RIBBON;
                 }
-                if model.sheet_feeder() {
+                if model.sheet_feeder().is_some() {
                     w |= STATUS_SHEET_FEEDER;
                 }
                 w

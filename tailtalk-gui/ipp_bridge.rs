@@ -25,7 +25,7 @@ use tailtalk::{
     adsp::AdspAddress,
     atp::{Atp, AtpAddress},
     ddp::DdpHandle,
-    imagewriter::{self, ImageWriter, ImageWriterModel},
+    imagewriter::{self, ImageWriter, ImageWriterModel, IdentifiedModel, ImageWriterStatus},
     nbp::NbpHandle,
     pap::PapClient,
     stylewriter::{
@@ -424,6 +424,56 @@ impl Default for PrinterCaps {
     }
 }
 
+impl PrinterCaps {
+    /// Creates a PrinterCaps for an ImageWriter based on a queried PAPStatus value and a self_id response from
+    /// the printer, if one was received.
+    fn imagewriter(model: ImageWriterModel, status: &ImageWriterStatus, self_id: Option<&IdentifiedModel>) -> Self {
+        // TODO: Expose the discovered bin counts as additional media trays for IPP clients to use
+        let (ribbon, _bins) = match self_id {
+            Some(id) => (id.colour_ribbon(), id.sheet_feeder().map_or(0, |f| f.bins())),
+            None if model.status_reports_options() => (status.color_ribbon(), u8::from(status.sheet_feeder())),
+            None => (false, 0),
+        };
+        Self {
+            color: ribbon && IwProfile::of(model).has_color(),
+            ..Self::from(model)
+        }
+    }
+
+    /// Connects to an ImageWriter at the specified address and attempts to query both its
+    /// status word via PAP, and via a self-ID query (If the printer was not marked as busy).
+    /// 
+    /// Returns Ok(None) if we connected OK but it was marked as busy, and Ok(Some(Self)) otherwise.
+    /// Read an ImageWriter's status and, if it's free, ask for its self-ID.
+    /// `Ok(None)` when it's busy, so discovery can try again next cycle rather
+    /// than registering it with guessed caps.
+    async fn query_imagewriter(ddp: &DdpHandle, addr: AtpAddress, model: ImageWriterModel) -> anyhow::Result<Option<Self>> {
+        let status = ImageWriter::status_of(ddp, addr).await?;
+
+        tracing::info!(
+            "IPP bridge: ImageWriter status 0x{:04X} ribbon={} feeder={} busy={}{}",
+            status.raw,
+            status.ribbon_text(),
+            status.sheet_feeder(),
+            status.busy(),
+            status.error_text().map(|e| format!(" error='{e}'")).unwrap_or_default(),
+        );
+
+        if status.busy() {
+            return Ok(None);
+        }
+
+        let self_id = ImageWriter::self_id(ddp, addr).await.unwrap_or_else(|e| {
+            tracing::warn!("IPP bridge: ImageWriter self-ID failed ({e})");
+            None
+        });
+
+        tracing::info!("IPP bridge: ImageWriter self-id: {self_id:?}");
+
+        Ok(Some(Self::imagewriter(model, &status, self_id.as_ref())))
+    }
+}
+
 #[derive(Clone)]
 struct Printer {
     name: String,
@@ -441,7 +491,7 @@ impl Printer {
     }
 
     /// Returns the unprintable margin area as a set of (left, right, top, bottom) coordinates
-    /// in hundredths of a milimetre for a given paper width.
+    /// in hundredths of a millimetre for a given paper width.
     ///
     /// TODO: We do not query the margins for PostScript LaserWriters. We _really_ should
     /// as handling Option<> here is really ugly.
@@ -508,6 +558,44 @@ impl Printer {
     /// The rendering profile. Only meaningful for an ImageWriter.
     fn iw_profile(&self) -> &'static IwProfile {
         IwProfile::of(self.caps.iw_family)
+    }
+
+    /// Build an ImageWriter print job from the request and this printer's caps.
+    /// TODO: Refactor me - most of these args belong more in a "Job" kinda struct that we can then
+    /// reshare with the StyleWriter code.
+    #[allow(clippy::too_many_arguments)]
+    fn imagewriter_job(
+        &self,
+        job: Arc<Mutex<JobRecord>>,
+        ddp: DdpHandle,
+        doc: Vec<u8>,
+        fmt: String,
+        parsed: &IppRequestResponse,
+        job_lock: Arc<Mutex<()>>,
+        job_id: u32,
+        active_guard: PrintingGuard,
+    ) -> ImageWriterJob {
+        let media_pts = job_media_pts(parsed, &self.caps.media_default);
+        let wants_color = job_color_mode(parsed).as_deref() != Some("monochrome");
+        tracing::info!(
+            "IPP: ImageWriter job {job_id}: model={:?} media={media_pts:?}pt wants_color={wants_color}",
+            self.caps.iw_family,
+        );
+        ImageWriterJob {
+            job,
+            ddp,
+            addr: self.addr.into(),
+            profile: self.iw_profile(),
+            doc,
+            fmt,
+            media_pts,
+            wants_color,
+            model: self.caps.iw_family,
+            caps_color: self.caps.color,
+            job_lock,
+            job_id,
+            _active_guard: active_guard,
+        }
     }
 }
 
@@ -740,11 +828,12 @@ async fn discover(
     active: &Arc<ActivePrinters>,
 ) {
     // (kind, NBP type pattern) for each supported printer family.
-    let lookups: [(PrinterKind, &str); 4] = [
+    let lookups: [(PrinterKind, &str); _] = [
         (PrinterKind::LaserWriter, "=:LaserWriter@*"),
         (PrinterKind::StyleWriter, "=:ColorStyleWriter2400AT@*"),
         (PrinterKind::StyleWriter, "=:StyleWriter1200AT@*"),
         (PrinterKind::ImageWriter, "=:ImageWriter@*"),
+        (PrinterKind::ImageWriter, "=:LQ@*"),
     ];
 
     let entities: Vec<(PrinterKind, EntityName)> = lookups
@@ -849,8 +938,12 @@ async fn discover(
             PrinterKind::ImageWriter => {
                 let model = ImageWriterModel::from_nbp_type(&tuple.entity_name.entity_type.to_utf8_string())
                     .unwrap_or_default();
-                match query_imagewriter_caps(ddp, addr.into(), model).await {
-                    Ok(caps) => caps,
+                match PrinterCaps::query_imagewriter(ddp, addr.into(), model).await {
+                    Ok(Some(caps)) => caps,
+                    Ok(None) => {
+                        tracing::info!("IPP bridge: ImageWriter '{name}' is busy, deferring registration");
+                        continue;
+                    }
                     Err(e) => {
                         tracing::warn!("IPP bridge: ImageWriter caps query for '{name}' failed ({e}), using defaults");
                         PrinterCaps::from(model)
@@ -932,31 +1025,6 @@ impl From<ImageWriterModel> for PrinterCaps {
             iw_family: model,
         }
     }
-}
-
-/// Query an ImageWriter's LocalTalk Option Card for the one capability it
-/// exposes: whether a color ribbon is installed.
-///
-/// The sheet-feeder bit deliberately does not become a second `media-source`:
-/// the feeder replaces the friction/tractor path rather than adding a
-/// selectable tray, and there is no command to choose between them.
-async fn query_imagewriter_caps(ddp: &DdpHandle, addr: AtpAddress, model: ImageWriterModel) -> anyhow::Result<PrinterCaps> {
-    let status = ImageWriter::status_of(ddp, addr).await?;
-
-    tracing::info!(
-        "IPP bridge: ImageWriter status 0x{:04X} ribbon={} feeder={} busy={}{}",
-        status.raw,
-        status.ribbon_text(),
-        status.sheet_feeder(),
-        status.busy(),
-        status.error_text().map(|e| format!(" error='{e}'")).unwrap_or_default(),
-    );
-
-    Ok(PrinterCaps {
-        color: status.color_ribbon() && IwProfile::of(model).has_color(),
-        model: model.name().to_string(),
-        ..PrinterCaps::from(model)
-    })
 }
 
 /// Query a StyleWriter's model and installed cartridge over a short-lived
@@ -1316,7 +1384,7 @@ async fn handle_ipp(
                                 tracing::error!("IPP: rasterise failed: {e}");
                                 let mut j = job.lock().await;
                                 j.state = JobState::Aborted;
-                                j.state_message = format!("rasterise failed: {e}");
+                                j.state_message = format!("Rasterise failed: {e}");
                                 return;
                             }
                         };
@@ -1369,105 +1437,9 @@ async fn handle_ipp(
                     ));
                 }
                 PrinterKind::ImageWriter => {
-                    let addr: AtpAddress = printer.addr.into();
-                    let media_pts = job_media_pts(&parsed, &printer.caps.media_default);
-                    let wants_color = job_color_mode(&parsed).as_deref() != Some("monochrome");
-                    let caps_color = printer.caps.color;
-                    let profile = printer.iw_profile();
-                    tracing::info!(
-                        "IPP: ImageWriter job {job_id}: model={:?} media={media_pts:?}pt wants_color={wants_color}",
-                        printer.caps.iw_family,
-                    );
-                    tokio::spawn(async move {
-                        let _active_guard = active_guard;
-                        // One socket, read twice: once now to pick the device, and
-                        // again once we hold the printer.
-                        let status = imagewriter::StatusHandle::new(&ddp, addr).await;
-
-                        // The ribbon can be swapped between discovery and now, and
-                        // the status call needs no connection, so ask again rather
-                        // than rasterise for a ribbon that has since changed.
-                        let color = match status.read().await {
-                            // Off line counts as well as out of paper. A
-                            // deselected printer will not print, so the job
-                            // would sit on the PAP connection blocking the
-                            // queue behind it with nothing said.
-                            Ok(s) if !s.ready_to_print() => {
-                                let msg = s.error_text().unwrap_or_else(|| "Printer not ready".to_string());
-                                tracing::error!("IPP: ImageWriter job {job_id} refused: {msg}");
-                                let mut j = job.lock().await;
-                                j.state = JobState::Aborted;
-                                j.state_message = msg;
-                                return;
-                            }
-                            Ok(s) => wants_color && s.color_ribbon(),
-                            Err(e) => {
-                                // Not fatal: the job can still print, it just uses
-                                // the ribbon seen at discovery.
-                                tracing::warn!("IPP: ImageWriter job {job_id} status query failed ({e})");
-                                wants_color && caps_color
-                            }
-                        };
-                        job.lock().await.state_message = "Rasterising".to_string();
-                        let raster = match profile.rasterise(doc, &fmt, media_pts, color, job_id).await {
-                            Ok(r) => r,
-                            Err(e) => {
-                                tracing::error!("IPP: ImageWriter rasterise failed: {e}");
-                                let mut j = job.lock().await;
-                                j.state = JobState::Aborted;
-                                j.state_message = format!("rasterise failed: {e}");
-                                return;
-                            }
-                        };
-                        tracing::info!("IPP: rasterised ImageWriter job {job_id} to {} bytes", raster.len());
-                        if !profile.raster_has_ink(&raster) {
-                            let msg = format!(
-                                "Ghostscript rendered a blank page ({} bytes, no dot data)",
-                                raster.len()
-                            );
-                            tracing::error!(
-                                "IPP: ImageWriter job {job_id} refused: {msg}. \
-                                 Check the log for what gs made of the document."
-                            );
-                            let mut j = job.lock().await;
-                            j.state = JobState::Aborted;
-                            j.state_message = msg;
-                            return;
-                        }
-                        job.lock().await.state_message = "Waiting for printer".to_string();
-                        let _pap_guard = job_lock.lock().await;
-
-                        // The check above can be minutes stale by now if this job
-                        // queued behind another, so confirm the printer is still
-                        // ready before feeding it. A failed read is not fatal
-                        // here; the print itself is the better error in that case.
-                        if let Ok(s) = status.read().await
-                            && !s.ready_to_print()
-                        {
-                            let msg = s.error_text().unwrap_or_else(|| "Printer not ready".to_string());
-                            tracing::error!("IPP: ImageWriter job {job_id} refused at print time: {msg}");
-                            let mut j = job.lock().await;
-                            j.state = JobState::Aborted;
-                            j.state_message = msg;
-                            return;
-                        }
-
-                        job.lock().await.state_message = "Printing".to_string();
-                        match print_to_pap_imagewriter(ddp, addr, raster).await {
-                            Ok(()) => {
-                                let mut j = job.lock().await;
-                                j.impressions_completed = 1;
-                                j.state = JobState::Completed;
-                                j.state_message = "Completed".to_string();
-                            }
-                            Err(e) => {
-                                tracing::error!("IPP: job {job_id} PAP error: {e}");
-                                let mut j = job.lock().await;
-                                j.state = JobState::Aborted;
-                                j.state_message = format!("PAP error: {e}");
-                            }
-                        }
-                    });
+                    let iw_job =
+                        printer.imagewriter_job(job, ddp, doc, fmt, &parsed, job_lock, job_id, active_guard);
+                    tokio::spawn(iw_job.run());
                 }
             }
             job_created_response(job_id, &job_uri, req_id)
@@ -2367,7 +2339,7 @@ async fn run_stylewriter_job(
             tracing::error!("IPP: StyleWriter job {job_id} rasterise failed: {e}");
             let mut j = job.lock().await;
             j.state = JobState::Aborted;
-            j.state_message = format!("rasterise failed: {e}");
+            j.state_message = format!("Rasterise failed: {e}");
             return;
         }
     };
@@ -2634,17 +2606,128 @@ async fn print_to_pap(ddp: DdpHandle, addr: AtpAddress, doc: Vec<u8>) -> anyhow:
     Ok(output)
 }
 
-/// Like `print_to_pap`, but for ImageWriter: there's no PostScript
-/// interpreter behind it, so there's no interactive stdout to read back
-/// after the job.
-async fn print_to_pap_imagewriter(ddp: DdpHandle, addr: AtpAddress, doc: Vec<u8>) -> anyhow::Result<()> {
-    if doc.is_empty() {
-        tracing::warn!("IPP: empty ImageWriter document, skipping print");
-        return Ok(());
+/// Little helper struct so we can kick off a self-contained ImageWriter job. 
+/// TODO: Lets refactor this further in to some shared "Job" type as I want this
+/// to be shared with StyleWriter eventually.
+struct ImageWriterJob {
+    job: Arc<Mutex<JobRecord>>,
+    ddp: DdpHandle,
+    addr: AtpAddress,
+    profile: &'static IwProfile,
+    doc: Vec<u8>,
+    fmt: String,
+    media_pts: (f32, f32),
+    wants_color: bool,
+    /// What model this job is targeting
+    model: ImageWriterModel,
+    /// The colour ribbon seen at discovery.
+    caps_color: bool,
+    job_lock: Arc<Mutex<()>>,
+    job_id: u32,
+    /// Kept here so our printer is kept alive for as long as this job is running.
+    _active_guard: PrintingGuard,
+}
+
+impl ImageWriterJob {
+    /// Kicks off the actual job towards the printer over the network. First verifies
+    /// the printer is ready to go, then rasterises it, and streams the job data
+    /// over the network.
+    async fn run(mut self) {
+        let job_id = self.job_id;
+        let status = imagewriter::StatusHandle::new(&self.ddp, self.addr).await;
+
+        let ribbon = match status.read().await {
+            // Check that it is actually ready to receive jobs from us
+            Ok(s) if !s.ready_to_print() => {
+                let msg = s.error_text().unwrap_or_else(|| "Printer not ready".to_string());
+                tracing::error!("IPP: ImageWriter job {job_id} refused: {msg}");
+                self.abort(msg).await;
+                return;
+            }
+            // For an IW II we just use the latest value from PAP status on if it has a colour ribbon.
+            Ok(s) if self.model.status_reports_options() => s.color_ribbon(),
+            // An LQ responds back, but we always prefer the self-ID value for it
+            Ok(_) => self.caps_color,
+            // Fall back to the saved value if we couldn't query it again
+            Err(e) => {
+                tracing::warn!("IPP: ImageWriter job {job_id} status query failed ({e})");
+                self.caps_color
+            }
+        };
+        let color = self.wants_color && ribbon;
+
+        self.job.lock().await.state_message = "Rasterising".to_string();
+        let doc = std::mem::take(&mut self.doc);
+        let raster = match self.profile.rasterise(doc, &self.fmt, self.media_pts, color, job_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("IPP: ImageWriter rasterise failed: {e}");
+                self.abort(format!("Rasterise failed: {e}")).await;
+                return;
+            }
+        };
+        tracing::info!("IPP: rasterised ImageWriter job {job_id} to {} bytes", raster.len());
+        if !self.profile.raster_has_ink(&raster) {
+            let msg = format!(
+                "Ghostscript rendered a blank page ({} bytes, no dot data)",
+                raster.len()
+            );
+            tracing::error!(
+                "IPP: ImageWriter job {job_id} refused: {msg}. \
+                 Check the log for what gs made of the document."
+            );
+            self.abort(msg).await;
+            return;
+        }
+        self.job.lock().await.state_message = "Waiting for printer".to_string();
+        let _pap_guard = self.job_lock.lock().await;
+
+        // The check above can be minutes stale by now if this job
+        // queued behind another, so confirm the printer is still
+        // ready before feeding it. A failed read is not fatal
+        // here; the print itself is the better error in that case.
+        if let Ok(s) = status.read().await
+            && !s.ready_to_print()
+        {
+            let msg = s.error_text().unwrap_or_else(|| "Printer not ready".to_string());
+            tracing::error!("IPP: ImageWriter job {job_id} refused at print time: {msg}");
+            self.abort(msg).await;
+            return;
+        }
+
+        self.job.lock().await.state_message = "Printing".to_string();
+        match self.print(&raster).await {
+            Ok(()) => {
+                let mut j = self.job.lock().await;
+                j.impressions_completed = 1;
+                j.state = JobState::Completed;
+                j.state_message = "Completed".to_string();
+            }
+            Err(e) => {
+                tracing::error!("IPP: job {job_id} PAP error: {e}");
+                self.abort(format!("PAP error: {e}")).await;
+            }
+        }
     }
-    let mut printer = ImageWriter::connect(&ddp, addr).await?;
-    printer.print_bytes(&doc).await?;
-    printer.close().await
+
+    /// Mark the job aborted, with `msg` as its status.
+    async fn abort(&self, msg: String) {
+        let mut j = self.job.lock().await;
+        j.state = JobState::Aborted;
+        j.state_message = msg;
+    }
+
+    /// Stream the raster over PAP. There's no PostScript interpreter behind
+    /// an ImageWriter, so there's no output to read back after the job.
+    async fn print(&self, raster: &[u8]) -> anyhow::Result<()> {
+        if raster.is_empty() {
+            tracing::warn!("IPP: empty ImageWriter document, skipping print");
+            return Ok(());
+        }
+        let mut printer = ImageWriter::connect(&self.ddp, self.addr).await?;
+        printer.print_bytes(raster).await?;
+        printer.close().await
+    }
 }
 
 /// Returns the PS error string from `%%[ Error: ]%%` lines; ignores `PrinterError`/`LastError`.

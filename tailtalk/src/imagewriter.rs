@@ -48,11 +48,14 @@
 use crate::atp::{Atp, AtpAddress};
 use crate::ddp::DdpHandle;
 use crate::nbp::NbpHandle;
-use crate::pap::{IMAGEWRITER_CHUNK_SIZE, PapClient, PapStatusHandle};
+use crate::pap::{self, IMAGEWRITER_CHUNK_SIZE, PapClient, PapStatusHandle};
+use crate::Duration;
 use anyhow::{Result, anyhow};
 use encoding_rs::MACINTOSH;
 use tailtalk_packets::nbp::{EntityName, NbpTuple};
 use tokio::io::AsyncRead;
+
+pub use tailtalk_core::imagewriter::{ImageWriterModel as IdentifiedModel, SheetFeeder};
 
 /// Which printer an option card is fitted to, as its NBP type shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,6 +92,11 @@ impl ImageWriterModel {
             Self::LQ => "Apple ImageWriter LQ",
         }
     }
+
+    /// Whether this model's card reports the ribbon and feeder in the PAP status word.
+    pub const fn status_reports_options(self) -> bool {
+        matches!(self, Self::II)
+    }
 }
 
 /// The NBP type the LocalTalk Option Card registers itself under - "ImageWriter" for
@@ -123,6 +131,13 @@ const LOW_BYTE: u16 = 0x00FF;
 /// How many PAP status calls [`StatusHandle::read`] makes before giving up on
 /// the card returning a valid word.
 pub const DEFAULT_STATUS_ATTEMPTS: usize = 3;
+
+/// How long a card gets to answer `ESC ?`.
+const SELF_ID_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`ImageWriter::self_id`] waits for a connection. A busy card
+/// refuses until its job ends.
+const SELF_ID_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A decoded `statusBits` word from an ImageWriter II/LQ LocalTalk Option Card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,11 +333,41 @@ impl ImageWriter {
             .collect())
     }
 
+    /// Ask the connected printer for its self-ID which both an ImageWriter II and an LQ
+    /// should respond to over AppleTalk. This operation goes over the same PAP connection
+    /// as job data. `Ok(None)` when nothing recognisable comes back (An OG ImageWriter will do this
+    /// when backed by InkTalk).
+    pub async fn identify(&mut self) -> Result<Option<IdentifiedModel>> {
+        self.pap.write(tailtalk_core::imagewriter::SELF_ID, false).await?;
+
+        match tokio::time::timeout(SELF_ID_REPLY_TIMEOUT, self.pap.read_one()).await {
+            Ok(reply) => Ok(IdentifiedModel::try_from(reply?.0.as_slice()).ok()),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Attempts to connect to an ImageWriter and run the Self ID query against it. If the
+    /// printer responds the result should be Some(IdentifiedModel), and if it did not it will
+    /// be None.
+    pub async fn self_id(ddp: &DdpHandle, address: AtpAddress) -> Result<Option<IdentifiedModel>> {
+        let mut printer = Self::connect_within(ddp, address, SELF_ID_CONNECT_TIMEOUT).await?;
+        let found = printer.identify().await;
+
+        printer.close().await?;
+
+        found
+    }
+
     /// Open a PAP connection to the printer at `address`.
     pub async fn connect(ddp: &DdpHandle, address: AtpAddress) -> Result<Self> {
+        Self::connect_within(ddp, address, pap::CONNECT_TIMEOUT).await
+    }
+
+    /// [`Self::connect`], giving up once `timeout` has passed.
+    async fn connect_within(ddp: &DdpHandle, address: AtpAddress, timeout: Duration) -> Result<Self> {
         let (_, req, resp) = Atp::spawn(ddp, None).await;
         let mut pap = PapClient::new(req, resp);
-        pap.connect(address).await?;
+        pap.connect_with_timeout(address, timeout).await?;
         pap.chunk_size = Some(IMAGEWRITER_CHUNK_SIZE);
         let status = StatusHandle::new(ddp, address).await;
         Ok(Self {
