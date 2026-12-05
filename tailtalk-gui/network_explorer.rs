@@ -703,7 +703,7 @@ async fn query_stylewriter(ddp: &DdpHandle, addr: AdspAddress) -> anyhow::Result
     let give_up = tokio::time::Instant::now() + SW_SESSION_TIMEOUT;
     let mut session = StyleWriterSession::connect(ddp, addr, "TailTalk", Some(give_up)).await?;
     let info = session.query_info().await;
-    let _ = session.abort().await;
+    let _ = session.close().await;
     let info = info?;
 
     /// Render a raw status byte as hex, or a placeholder when unanswered.

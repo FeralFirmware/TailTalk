@@ -372,7 +372,7 @@ impl StyleWriterSession {
     /// Identify the printer and, on a Color StyleWriter, its submodel and
     /// cartridge, and read its status, without feeding paper. Meant for a
     /// session of its own, which connects, calls this, then calls
-    /// [`Self::abort`].
+    /// [`Self::close`].
     ///
     /// A printer that ignores the first `?` is reset and asked again, as an
     /// original StyleWriter left idle ignores `?` until it has been reset. A
@@ -858,6 +858,12 @@ impl StyleWriterSession {
         self.poll_status(core::QUERY_STATUS, deadline)
             .await
             .is_some_and(|s| s & status1::PRINTED != 0)
+    }
+
+    /// End a session that fed no paper, such as one for [`Self::query_info`],
+    /// leaving the printer as it is.
+    pub async fn close(self) -> anyhow::Result<()> {
+        self.teardown(false).await
     }
 
     /// Abort a job that failed part way. This skips the finish and goes
