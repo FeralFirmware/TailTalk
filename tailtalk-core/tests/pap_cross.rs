@@ -132,7 +132,7 @@ async fn embedded_imagewriter_streams_a_job_verbatim() {
     let received = Arc::new(Mutex::new(Vec::<u8>::new()));
     let received_in_task = received.clone();
     // The ribbon currently in the printer, which the test swaps mid-job.
-    let ribbon: Arc<Mutex<&'static [u8]>> = Arc::new(Mutex::new(b"IW10CF"));
+    let ribbon: Arc<Mutex<&'static [u8]>> = Arc::new(Mutex::new(b"IW10CF\r"));
     let ribbon_in_task = ribbon.clone();
     // Set if a self ID query is ever emitted between OpenConn and CloseConn.
     let identify_during_job = Arc::new(Mutex::new(false));
@@ -140,7 +140,7 @@ async fn embedded_imagewriter_streams_a_job_verbatim() {
 
     let ddp_for_task = ddp.clone();
     tokio::spawn(async move {
-        let mut role = ImageWriterRole::new(LISTENER_SOCKET, CONN_SOCKET);
+        let mut role = ImageWriterRole::new(LISTENER_SOCKET, CONN_SOCKET, imagewriter::NBP_TYPE);
         role.set_sink_credit(64 * 1024, 0);
         let start = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
@@ -210,7 +210,7 @@ async fn embedded_imagewriter_streams_a_job_verbatim() {
     client.print(&job).await.expect("print failed");
 
     // The operator swaps to a black ribbon while the job is running.
-    *ribbon.lock().unwrap() = b"IW10";
+    *ribbon.lock().unwrap() = b"IW10\r";
 
     let all = received.lock().unwrap().clone();
     assert_eq!(
@@ -244,7 +244,7 @@ async fn embedded_imagewriter_reports_option_card_status() {
 
     let ddp_for_task = ddp.clone();
     tokio::spawn(async move {
-        let mut role = ImageWriterRole::new(LISTENER_SOCKET, CONN_SOCKET);
+        let mut role = ImageWriterRole::new(LISTENER_SOCKET, CONN_SOCKET, imagewriter::NBP_TYPE);
         role.set_sink_credit(64 * 1024, 0);
         let start = tokio::time::Instant::now();
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
@@ -267,10 +267,10 @@ async fn embedded_imagewriter_reports_option_card_status() {
     });
 
     // The option card's status buffer: two statusBits bytes, low byte
-    // first. The static ready word is 0x0080 (colour ribbon bit only).
+    // first. The static ready word is 0x0000.
     let (_sock, requestor, _responder) = Atp::spawn(&ddp, None).await;
     let status = PapClient::get_status_bytes(requestor, listener_addr())
         .await
         .expect("SendStatus failed");
-    assert_eq!(status, vec![0x80, 0x00]);
+    assert_eq!(status, vec![0x00, 0x00]);
 }

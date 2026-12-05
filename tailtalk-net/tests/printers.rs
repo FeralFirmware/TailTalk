@@ -12,7 +12,7 @@ use tailtalk::atp::{Atp, AtpAddress};
 use tailtalk::imagewriter::ImageWriter;
 use tailtalk::pap::PapClient;
 use tailtalk::stylewriter::StyleWriterSession;
-use tailtalk_core::stylewriter;
+use tailtalk_core::{imagewriter, stylewriter};
 use tailtalk_net::printer::{FastClock, Printer, PrinterEvent, RenameError, WINDOW};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -55,7 +55,7 @@ async fn stylewriter_serves_a_desktop_session() {
             let net = start(0xC0FFEE, link);
             let addr = settle(net, &desk).await;
 
-            let printer = Printer::stylewriter(net, "Sty", FastClock::Unsupported).unwrap();
+            let printer = Printer::stylewriter(net, "Sty", stylewriter::NBP_TYPE, FastClock::Unsupported).unwrap();
             let socket = printer.socket();
             let (tx, rx) = port(StyleWriterModel::default());
             let mut events = serve(printer, tx, rx);
@@ -96,9 +96,9 @@ async fn imagewriter_streams_a_job_verbatim_and_reads_the_ribbon() {
             let net = start(0xBEEF, link);
             let addr = settle(net, &desk).await;
 
-            let printer = Printer::imagewriter(net, "Inky").unwrap();
+            let printer = Printer::imagewriter(net, "Inky", imagewriter::NBP_TYPE).unwrap();
             let listener = atp_addr(addr, printer.socket());
-            let ident = Arc::new(Mutex::new(&b"IW10CF"[..]));
+            let ident = Arc::new(Mutex::new(&b"IW10CF\r"[..]));
             let (tx, rx) = port(ImageWriterModel { ident: ident.clone() });
             let written = tx.written.clone();
             let mut events = serve(printer, tx, rx);
@@ -129,7 +129,7 @@ async fn imagewriter_streams_a_job_verbatim_and_reads_the_ribbon() {
             assert_eq!(*written.lock().unwrap(), job, "job bytes must pass untouched");
 
             // A black ribbon goes in; the between-jobs query notices.
-            *ident.lock().unwrap() = b"IW10";
+            *ident.lock().unwrap() = b"IW10\r";
             client.close().await.expect("CloseConn failed");
             assert_eq!(
                 events.recv().await,
@@ -151,7 +151,7 @@ async fn imagewriter_rename_reregisters_and_reports() {
             let net = start(0xBEEF, link);
             let addr = settle(net, &desk).await;
 
-            let printer = Printer::imagewriter(net, "Inky").unwrap();
+            let printer = Printer::imagewriter(net, "Inky", imagewriter::NBP_TYPE).unwrap();
             let listener = atp_addr(addr, printer.socket());
             let (tx, rx) = port(Silent);
             let written = tx.written.clone();
@@ -192,7 +192,7 @@ async fn name_handle_renames_while_the_printer_runs() {
             let net = start(0xF00D, link);
             settle(net, &desk).await;
 
-            let printer = Printer::stylewriter(net, "Inky", FastClock::Unsupported).unwrap();
+            let printer = Printer::stylewriter(net, "Inky", stylewriter::NBP_TYPE, FastClock::Unsupported).unwrap();
             let name = printer.name_handle();
             let (tx, rx) = port(Silent);
             let mut events = serve(printer, tx, rx);
@@ -227,10 +227,10 @@ async fn name_handle_outliving_its_printer_touches_no_other() {
             let net = start(0xFEED, link);
             settle(net, &desk).await;
 
-            let first = Printer::stylewriter(net, "First", FastClock::Unsupported).unwrap();
+            let first = Printer::stylewriter(net, "First", stylewriter::NBP_TYPE, FastClock::Unsupported).unwrap();
             let stale = first.name_handle();
             drop(first);
-            let second = Printer::stylewriter(net, "Second", FastClock::Unsupported).unwrap();
+            let second = Printer::stylewriter(net, "Second", stylewriter::NBP_TYPE, FastClock::Unsupported).unwrap();
 
             assert_eq!(stale.get(), None);
             assert_eq!(stale.set("Hijacked"), Err(RenameError::Gone));
@@ -301,7 +301,7 @@ async fn stylewriter_reports_when_its_output_has_drained() {
             let net = start(0xD0D0, link);
             let addr = settle(net, &desk).await;
 
-            let printer = Printer::stylewriter(net, "Sty", FastClock::Unsupported).unwrap();
+            let printer = Printer::stylewriter(net, "Sty", stylewriter::NBP_TYPE, FastClock::Unsupported).unwrap();
             let target = AdspAddress {
                 network_number: addr.network_number,
                 node_number: addr.node_number,

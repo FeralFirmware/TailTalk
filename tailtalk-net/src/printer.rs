@@ -22,9 +22,9 @@ use embassy_futures::select::{Either, select};
 use embedded_io_async::{Error as _, ErrorKind, Read, Write};
 use tailtalk_core::Micros;
 use tailtalk_core::ddp::Datagram;
-use tailtalk_core::imagewriter::{self, ImageWriterEvent, ImageWriterRole};
+use tailtalk_core::imagewriter::{ImageWriterEvent, ImageWriterRole};
 use tailtalk_core::pap::{self, PapEvent, PapServer};
-use tailtalk_core::stylewriter::{self, StyleWriterEvent, StyleWriterRole};
+use tailtalk_core::stylewriter::{StyleWriterEvent, StyleWriterRole};
 
 pub use tailtalk_core::stylewriter::{FastClock, PortClock};
 use tailtalk_packets::ddp::DdpProtocolType;
@@ -93,6 +93,7 @@ trait Role: Send + 'static {
     fn colour_ribbon(&self) -> Option<bool> {
         None
     }
+    fn set_offline(&mut self, _offline: bool);
 }
 
 enum RoleEvent {
@@ -105,6 +106,9 @@ enum RoleEvent {
 }
 
 impl Role for StyleWriterRole {
+    // ImageWriter specific functionality, nothing to do for us
+    fn set_offline(&mut self, _offline: bool) {}
+
     fn handle_datagram(&mut self, _dst: u8, src: ServiceAddress, payload: &[u8], now: Micros) {
         StyleWriterRole::handle_datagram(self, src, payload, now);
     }
@@ -196,6 +200,10 @@ impl Role for ImageWriterRole {
     fn colour_ribbon(&self) -> Option<bool> {
         Some(ImageWriterRole::colour_ribbon(self))
     }
+
+    fn set_offline(&mut self, offline: bool) {
+        ImageWriterRole::set_offline(self, offline);
+    }
 }
 
 impl Role for PapServer {
@@ -237,6 +245,9 @@ impl Role for PapServer {
             PapEvent::ConnectionClosed => RoleEvent::Event(PrinterEvent::JobEnded { clean: true }),
         })
     }
+
+    // ImageWriter specific functionality, nothing to do for us
+    fn set_offline(&mut self, _offline: bool) {}
 }
 
 enum PortEvent {
@@ -342,14 +353,14 @@ pub struct Printer<'a, P: Platform> {
 
 impl<'a, P: Platform> Printer<'a, P> {
     /// A StyleWriter with a LocalTalk adapter, registered as
-    /// `<name>:ColorStyleWriter2400AT@*` until [`PrinterName::set_type`] moves
+    /// `nbp_type` or until [`PrinterName::set_type`] moves
     /// it to the type a Mac looks up for its model (see
-    /// [`stylewriter::nbp_type_for`]). The port speaks the StyleWriter's serial
+    /// [`tailtalk_core::stylewriter::nbp_type_for`]). The port speaks the StyleWriter's serial
     /// command language, which passes through untouched apart from the
     /// printer's fast mode. `fast_clock` says whether the port can follow the
     /// printer into it (see [`FastClock`]).
-    pub fn stylewriter(net: Net<'a, P>, name: &str, fast_clock: FastClock) -> Result<Self, BindError> {
-        Self::bind(net, name, stylewriter::NBP_TYPE, 1, |inner, sockets| {
+    pub fn stylewriter(net: Net<'a, P>, name: &str, nbp_type: &'static str, fast_clock: FastClock) -> Result<Self, BindError> {
+        Self::bind(net, name, nbp_type, 1, |inner, sockets| {
             // ADSP connection IDs want to differ across boots, so a Mac does
             // not mistake a fresh connection for a stale one.
             let seed = inner.stack.next_random();
@@ -359,14 +370,10 @@ impl<'a, P: Platform> Printer<'a, P> {
 
     /// An ImageWriter II or LQ with its LocalTalk option card, registered as
     /// `<name>:ImageWriter|LQ@*`. The port speaks ImageWriter command bytes.
-    pub fn imagewriter(net: Net<'a, P>, name: &str) -> Result<Self, BindError> {
-        Self::bind(
-            net,
-            name,
-            imagewriter::ImageWriterRole::default_nbp(),
-            2,
-            |_, sockets| Box::new(ImageWriterRole::new(sockets[0], sockets[1])),
-        )
+    pub fn imagewriter(net: Net<'a, P>, name: &str, nbp_type: &'static str) -> Result<Self, BindError> {
+        Self::bind(net, name, nbp_type, 2, |_, sockets| {
+            Box::new(ImageWriterRole::new(sockets[0], sockets[1], nbp_type))
+        })
     }
 
     /// A plain PAP printer registered as `<name>:<nbp_type>@*`, answering
@@ -627,6 +634,9 @@ impl<P: Platform> PrinterName<'_, P> {
                     .ok_or(RenameError::BadName)?;
                 (s.socket, new_entity, s.registered.clone())
             };
+            if old.as_ref() == Some(&new_entity) {
+                return Ok(());
+            }
             if let Some(old) = &old {
                 inner.stack.nbp_unregister(old, socket);
             }
@@ -649,6 +659,14 @@ impl<P: Platform> PrinterName<'_, P> {
             }
             Ok(())
         })
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.net.with(|inner| {
+            if let Some(s) = inner.try_get::<PortState>(self.id, self.generation) {
+                s.role.set_offline(offline);
+            }
+        });
     }
 }
 

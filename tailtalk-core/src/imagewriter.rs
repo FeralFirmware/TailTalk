@@ -22,8 +22,8 @@
 //!
 //! Ribbon detection. Bit 7 of that word says a colour ribbon is fitted, and
 //! a serial ImageWriter will tell us: `ESC ?`, the self ID command
-//! (*ImageWriter II Technical Reference*, Table 6-7), is answered with an
-//! unterminated ASCII string `IW<width>[C][F]` - `IW` for an ImageWriter,
+//! (*ImageWriter II Technical Reference*, Table 6-7), is answered with a
+//! `\r` terminated ASCII string `IW<width>[C][F]` - `IW` for an ImageWriter,
 //! the carriage width in inches, then `C` only when a colour ribbon is in
 //! place and `F` only when the SheetFeeder is installed. The role asks once
 //! while idle and again after each job, since a ribbon can be swapped
@@ -38,13 +38,18 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use tailtalk_packets::nbp::ServiceAddress;
+use tailtalk_packets::nbp::{EntityName, ServiceAddress};
 
 use crate::Micros;
 use crate::pap::{PapEvent, PapServer};
 
 /// Self ID query (manual Table 6-7). Answered with `IW<width>[C][F]`.
 pub const SELF_ID: &[u8] = &[0x1B, b'?'];
+
+/// The NBP type the option card registers under on an II or the original.
+pub const NBP_TYPE: &str = "ImageWriter";
+/// The NBP type the option card registers under on an LQ.
+pub const NBP_TYPE_LQ: &str = "LQ";
 
 /// The card's rename command, followed by the new name as a Pascal string.
 pub const RENAME: &[u8] = &[0x1B, b'b'];
@@ -56,19 +61,15 @@ pub const STATUS_COLOUR_RIBBON: u16 = 0x0080;
 pub const STATUS_BUSY: u16 = 0x8000;
 /// Set when a status feeder is installed on this printer
 pub const STATUS_SHEET_FEEDER: u16 = 0x0040;
+/// The printer's select light is off (default start up state, or someone pushed the button)
+pub const STATUS_OFF_LINE: u16 = 0x0008;
 
-/// Status word for a ready printer 
-pub const READY_STATUS: u16 = STATUS_COLOUR_RIBBON;
-
-/// Longest self ID reply worth waiting for: `IW` + two width digits + `C` +
-/// `F`. A 15-inch LQ answers the same length.
+/// Longest self ID reply worth waiting for. LQ is the longest with all
+/// the options installed, returning `LQ1CE3P\r`
 const SELF_ID_MAX: usize = 8;
 
-/// Quiet time after the last byte that marks the end of the reply. It has
-/// no terminator, and the shortest valid one (`IW10`) is four bytes, so the
-/// only way to know it finished is that nothing more came. At 300 baud, the
-/// slowest rate the printer supports, one character takes 33 ms, so this
-/// cannot fall inside a reply that is still arriving.
+/// How long we will wait until we receive the terminating \r marker before
+/// giving up, in microseconds.
 const SELF_ID_GAP: Micros = 150_000;
 
 /// How long to wait for a reply that never starts before keeping the
@@ -238,9 +239,8 @@ impl ImageWriterModel {
     /// The NBP type string for registering this printer model
     pub const fn nbp_type(&self) -> &'static str {
         match self {
-            ImageWriterModel::ImageWriter => "ImageWriter",
-            ImageWriterModel::ImageWriterII(_) => "ImageWriter",
-            ImageWriterModel::ImageWriterLQ(_) => "LQ",
+            ImageWriterModel::ImageWriter | ImageWriterModel::ImageWriterII(_) => NBP_TYPE,
+            ImageWriterModel::ImageWriterLQ(_) => NBP_TYPE_LQ,
         }
     }
 }
@@ -249,8 +249,7 @@ pub struct ImageWriterRole {
     server: PapServer,
     ident: Ident,
     ident_reply: Vec<u8>,
-    /// When the last byte of a reply still being collected arrived. An II's
-    /// reply has no terminator, so it ends once this is [`SELF_ID_GAP`] old.
+    /// When the last byte of a reply still being collected arrived.
     reply_last: Option<Micros>,
     /// What model we have identified from ident_reply, if any.
     model: Option<ImageWriterModel>,
@@ -258,16 +257,14 @@ pub struct ImageWriterRole {
     events: VecDeque<ImageWriterEvent>,
     /// Set while the next job bytes are still the first of a job.
     job_start: bool,
+    /// The NBP type registered at boot, until the printer says otherwise.
+    boot_type: &'static str,
+    /// Whether the printer is currently self reporting as offline (i.e select light is off)
+    offline: bool,
 }
 
 impl ImageWriterRole {
-    /// FIXME: Because of bad choices I made we have to have an NBP name at bind
-    /// time. This is just the placeholder for now.
-    pub const fn default_nbp() -> &'static str {
-        ImageWriterModel::ImageWriter.nbp_type()
-    }
-
-    pub fn new(listener_socket: u8, conn_socket: u8) -> Self {
+    pub fn new(listener_socket: u8, conn_socket: u8, boot_type: &'static str) -> Self {
         let mut role = Self {
             server: PapServer::new(listener_socket, conn_socket),
             ident: Ident::Due,
@@ -276,7 +273,10 @@ impl ImageWriterRole {
             model: None,
             events: VecDeque::new(),
             job_start: true,
+            boot_type,
+            offline: false,
         };
+        role.server.set_read_keepalive(false);
         role.apply_status();
         role
     }
@@ -296,10 +296,13 @@ impl ImageWriterRole {
                 w
             }
             // The printer hasn't answered.
-            None => STATUS_COLOUR_RIBBON,
+            None => 0,
         };
         if self.server.busy() {
             word |= STATUS_BUSY;
+        }
+        if self.offline {
+            word |= STATUS_OFF_LINE;
         }
         word
     }
@@ -326,8 +329,7 @@ impl ImageWriterRole {
         self.server.set_sink_credit(bytes, now);
     }
 
-    /// Bytes the printer sent. Only the self ID reply is of interest; the
-    /// option card has no reverse data path, so anything else is dropped.
+    /// Bytes the printer sent.
     ///
     /// Read whenever it arrives, not only while a query is outstanding: the
     /// reply to a query sent after a job comes once the printer has printed
@@ -342,10 +344,10 @@ impl ImageWriterRole {
                 continue;
             }
             self.ident_reply.push(b);
-            // The LQ ends its reply with a CR. The II's has no terminator and
-            // ends when the line goes quiet, which `poll` watches for.
-            if b == b'\r' || self.ident_reply.len() >= SELF_ID_MAX {
-                self.settle_ident();
+            if b == b'\r' {
+                self.settle_ident(now);
+            } else if self.ident_reply.len() >= SELF_ID_MAX {
+                self.discard_partial();
             }
         }
         self.reply_last = (!self.ident_reply.is_empty()).then_some(now);
@@ -353,17 +355,19 @@ impl ImageWriterRole {
 
     /// Attempts to parse the identify string response from the printer, and if valid update
     /// our internal options.
-    fn settle_ident(&mut self) {
+    fn settle_ident(&mut self, now: Micros) {
         if let Ok(model) = ImageWriterModel::try_from(self.ident_reply.as_slice()) {
             let nbp_type = model.nbp_type();
             let changed = nbp_type != self.nbp_type();
             self.model = Some(model);
             self.apply_status();
 
-            // Answered. Anything that is not a reply leaves the query
-            // waiting for the real one.
+            // Check to see if we were waiting for a response (because we asked for it)
+            // or if this should get forwarded to remote clients
             if matches!(self.ident, Ident::Waiting { .. }) {
                 self.ident = Ident::Settled;
+            } else {
+                self.server.queue_output(&self.ident_reply, now);
             }
 
             if changed {
@@ -377,9 +381,8 @@ impl ImageWriterRole {
     }
 
     pub fn nbp_type(&self) -> &'static str {
-        self.model
-            .as_ref()
-            .map_or_else(Self::default_nbp, ImageWriterModel::nbp_type)
+        self.model.as_ref()
+            .map_or(self.boot_type, ImageWriterModel::nbp_type)
     }
 
     pub fn handle_datagram(
@@ -398,9 +401,15 @@ impl ImageWriterRole {
             .reply_last
             .is_some_and(|t| now.saturating_sub(t) >= SELF_ID_GAP)
         {
-            self.settle_ident();
+            self.discard_partial();
         }
         self.poll_ident(now);
+    }
+
+    /// Forget a reply that stopped before its CR.
+    fn discard_partial(&mut self) {
+        self.ident_reply.clear();
+        self.reply_last = None;
     }
 
     /// Issue or time out the self ID query. Never while a job is open: the
@@ -478,25 +487,39 @@ impl ImageWriterRole {
                 // well begin with 1B 62.
                 let at_start = self.job_start;
                 self.job_start = false;
-                match parse_rename(&bytes) {
+                match Self::parse_rename(&bytes) {
                     Some(name) if at_start => Some(ImageWriterEvent::Rename(name)),
                     _ => Some(ImageWriterEvent::ToPrinter(bytes)),
                 }
             }
         }
     }
-}
 
-/// Pull a rename out of a job's opening bytes: `ESC b` then a Pascal string,
-/// and nothing else. `ESC b` is unassigned in the ImageWriter's own command
-/// set, which is what left it free for the card to claim.
-fn parse_rename(bytes: &[u8]) -> Option<Vec<u8>> {
-    let rest = bytes.strip_prefix(RENAME)?;
-    let (&len, name) = rest.split_first()?;
-    if len == 0 || name.len() != len as usize {
-        return None;
+    /// Parses a rename request from a PAP job. This comes in as `ESC b`, the name
+    /// as a Pascal string, and if coming from an original Macintosh also the Type and Zone.
+    /// We strip these out as we dont need these.
+    fn parse_rename(bytes: &[u8]) -> Option<Vec<u8>> {
+        let rest = bytes.strip_prefix(RENAME)?;
+        let name = match EntityName::from_bytes(rest) {
+            Ok((entity, used)) if &rest[used..] == b"\r" => entity.object.as_wire().to_vec(),
+            _ => {
+                let (&len, name) = rest.split_first()?;
+                if name.len() != usize::from(len) {
+                    return None;
+                }
+                name.to_vec()
+            }
+        };
+        (!name.is_empty()).then_some(name)
     }
-    Some(name.to_vec())
+
+    /// Updates the reported offline status
+    pub fn set_offline(&mut self, offline: bool) {
+        if self.offline != offline {
+            self.offline = offline;
+            self.apply_status();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -530,7 +553,7 @@ mod tests {
 
     /// A role whose idle self ID query has just gone out, at time 0.
     fn asked() -> ImageWriterRole {
-        let mut role = ImageWriterRole::new(190, 191);
+        let mut role = ImageWriterRole::new(190, 191, NBP_TYPE);
         role.poll(0);
         assert_eq!(next_to_printer(&mut role).as_deref(), Some(SELF_ID));
         role
@@ -652,15 +675,14 @@ mod tests {
 
     /// The reply decides bits 7 (colour ribbon) and 6 (sheet feeder) of the
     /// word a Mac reads. Black is the *absence* of `C`, so it can only come
-    /// from a reply that arrived. An II's reply has no terminator and ends
-    /// when the line goes quiet. An LQ's ends at its CR with no wait, so those
-    /// rows are never polled. The longest LQ reply arrives whole.
+    /// from a reply that arrived. Both models end the reply at its CR, with no
+    /// wait. The longest LQ reply arrives whole.
     #[test]
     fn the_reply_decides_the_status_word() {
         let cases: &[(&[u8], u16)] = &[
-            (b"IW10CF", STATUS_COLOUR_RIBBON | STATUS_SHEET_FEEDER),
-            (b"IW10F", STATUS_SHEET_FEEDER),
-            (b"IW10", 0),
+            (b"IW10CF\r", STATUS_COLOUR_RIBBON | STATUS_SHEET_FEEDER),
+            (b"IW10F\r", STATUS_SHEET_FEEDER),
+            (b"IW10\r", 0),
             (b"LQ1CE3\r", STATUS_COLOUR_RIBBON | STATUS_SHEET_FEEDER),
             (b"LQ1P\r", 0),
         ];
@@ -668,11 +690,8 @@ mod tests {
             let mut role = asked();
             let mut mac = MiniClient::new(10, 70);
             role.printer_input(reply, 100);
-            if !reply.ends_with(b"\r") {
-                role.poll(100 + SELF_ID_GAP);
-            }
             assert_eq!(
-                wire_status(&mut role, &mut mac, 100 + SELF_ID_GAP),
+                wire_status(&mut role, &mut mac, 100),
                 word,
                 "{}",
                 reply.escape_ascii()
@@ -689,11 +708,10 @@ mod tests {
 
     /// UART reads cut a reply wherever they like, and a printer in XON/XOFF
     /// mode sends an XON as it comes ready, just ahead of the reply. The reply
-    /// starts at its `I` or `L`. An II's ends once the line has been quiet for
-    /// the gap counted from its last byte, so a shorter pause between pieces
-    /// does not end it early. An LQ's CR ends it whichever read it lands in.
-    /// Both replies are black-ribbon ones, so the colour default only changes
-    /// if the reply was read.
+    /// starts at its `I` or `L` and ends at its CR, whichever read that lands
+    /// in. The gap is counted from the last byte, so a shorter pause between
+    /// pieces does not drop the reply. Both replies are black-ribbon ones, so
+    /// the colour default only changes if the reply was read.
     #[test]
     fn a_reply_split_across_reads_is_put_back_together() {
         let mut role = asked();
@@ -703,7 +721,7 @@ mod tests {
         // A full gap after the first piece, but not after the second.
         role.poll(100 + SELF_ID_GAP);
         assert!(role.model.is_none(), "the reply is still arriving");
-        role.poll(second + SELF_ID_GAP);
+        role.printer_input(b"\r", 100 + SELF_ID_GAP);
         assert!(!role.colour_ribbon());
 
         let mut role = asked();
@@ -733,7 +751,7 @@ mod tests {
         role.poll(SELF_ID_TIMEOUT);
         assert_eq!(
             wire_status(&mut role, &mut mac, SELF_ID_TIMEOUT),
-            STATUS_COLOUR_RIBBON
+            0
         );
         // The caller sleeps on this deadline, so one already past would spin
         // its event loop.
@@ -743,14 +761,14 @@ mod tests {
         );
 
         let late = SELF_ID_TIMEOUT * 5;
-        role.printer_input(b"IW10", late);
+        role.printer_input(b"IW1", late);
         assert!(
             role.next_deadline()
                 .is_some_and(|t| t <= late + SELF_ID_GAP),
-            "a reply in progress must ask to be woken when the line goes quiet"
+            "a reply in progress must ask to be woken in case its CR never comes"
         );
-        role.poll(late + SELF_ID_GAP);
-        assert_eq!(wire_status(&mut role, &mut mac, late + SELF_ID_GAP), 0);
+        role.printer_input(b"0\r", late + 1_000);
+        assert_eq!(wire_status(&mut role, &mut mac, late + 1_000), 0);
     }
 
     /// The busy bit tells every Mac that a job is open, so it is set for as
@@ -759,7 +777,7 @@ mod tests {
     fn the_busy_bit_follows_the_session() {
         use tailtalk_packets::pap::{PapFunction, PapPacket};
 
-        let mut role = ImageWriterRole::new(190, 191);
+        let mut role = ImageWriterRole::new(190, 191, NBP_TYPE);
         let mut mac = MiniClient::new(10, 70);
         assert_eq!(wire_status(&mut role, &mut mac, 0) & STATUS_BUSY, 0, "idle");
 
@@ -803,7 +821,7 @@ mod tests {
         use crate::atp::AtpEvent;
         use tailtalk_packets::pap::{PapFunction, PapPacket};
 
-        let mut role = ImageWriterRole::new(190, 191);
+        let mut role = ImageWriterRole::new(190, 191, NBP_TYPE);
         role.set_sink_credit(64 * 1024, 0);
         let mut client = MiniClient::new(10, 70);
         client.open_conn(addr(130, role.listener_socket()), 0);
@@ -888,7 +906,7 @@ mod tests {
     /// The wire format: `ESC b`, a length byte, then the name.
     #[test]
     fn a_rename_is_pulled_out_of_the_job_stream() {
-        assert_eq!(parse_rename(b"\x1bb\x04Inky"), Some(b"Inky".to_vec()));
+        assert_eq!(ImageWriterRole::parse_rename(b"\x1bb\x04Inky"), Some(b"Inky".to_vec()));
     }
 
     /// Strict on its own, not only through the start-of-job rule: 1B 62
@@ -897,15 +915,15 @@ mod tests {
     #[test]
     fn only_a_bare_well_formed_rename_is_taken() {
         // Trailing bytes: a raster that merely opens with the same two bytes.
-        assert_eq!(parse_rename(b"\x1bb\x04Inky\x1bG0008"), None);
+        assert_eq!(ImageWriterRole::parse_rename(b"\x1bb\x04Inky\x1bG0008"), None);
         // Length byte disagreeing with what follows.
-        assert_eq!(parse_rename(b"\x1bb\x09Inky"), None);
+        assert_eq!(ImageWriterRole::parse_rename(b"\x1bb\x09Inky"), None);
         // Empty name.
-        assert_eq!(parse_rename(b"\x1bb\x00"), None);
+        assert_eq!(ImageWriterRole::parse_rename(b"\x1bb\x00"), None);
         // Truncated.
-        assert_eq!(parse_rename(b"\x1bb"), None);
+        assert_eq!(ImageWriterRole::parse_rename(b"\x1bb"), None);
         // An ordinary bitmap run.
-        assert_eq!(parse_rename(b"\x1bG0004\x1bb\x04Inky"), None);
+        assert_eq!(ImageWriterRole::parse_rename(b"\x1bG0004\x1bb\x04Inky"), None);
     }
 
     /// The manual's constraint (p89): the printer does not read a command
@@ -915,7 +933,7 @@ mod tests {
     /// out must therefore hold it back until the job is done.
     #[test]
     fn the_query_is_held_back_while_a_job_is_open() {
-        let mut role = ImageWriterRole::new(190, 191);
+        let mut role = ImageWriterRole::new(190, 191, NBP_TYPE);
         role.set_sink_credit(64 * 1024, 0);
 
         let mut client = MiniClient::new(10, 70);
@@ -952,8 +970,7 @@ mod tests {
     #[test]
     fn a_reply_that_is_not_an_imagewriter_id_is_ignored() {
         let mut role = asked();
-        role.printer_input(b"IW10", 100);
-        role.poll(100 + SELF_ID_GAP);
+        role.printer_input(b"IW10\r", 100);
         assert!(!role.colour_ribbon(), "a black ribbon to start from");
 
         role.printer_input(&[0xFF, b'C', 0x00, 0xAA, 0x55, 0x13], 1_000_000);

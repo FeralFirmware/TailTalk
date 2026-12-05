@@ -96,6 +96,9 @@ pub struct PapServer {
     session: Option<Session>,
     sink_credit: usize,
     events: VecDeque<PapEvent>,
+    /// Whether or not we should respond to client SendData requests with empty
+    /// responses even if we have not received any data from the printer.
+    read_keepalive: bool,
 }
 
 impl PapServer {
@@ -107,7 +110,14 @@ impl PapServer {
             session: None,
             sink_credit: 0,
             events: VecDeque::new(),
+            read_keepalive: true,
         }
+    }
+
+    /// Enable / disable the automatic SendData responses even if we have not received
+    /// any data from the printer.
+    pub fn set_read_keepalive(&mut self, on: bool) {
+        self.read_keepalive = on;
     }
 
     pub fn listener_socket(&self) -> u8 {
@@ -191,8 +201,7 @@ impl PapServer {
             }
         }
         if closed {
-            self.session = None;
-            self.events.push_back(PapEvent::ConnectionClosed);
+            self.end_session();
         }
         self.answer_read(now);
         self.maybe_pull(now);
@@ -210,7 +219,7 @@ impl PapServer {
         if let Some(s) = &self.session {
             fold(Some(s.next_tickle));
             fold(Some(s.last_activity + INACTIVITY_TIMEOUT));
-            if s.pending_read.is_some() {
+            if s.pending_read.is_some() && self.read_keepalive {
                 fold(Some(s.last_client_write + READ_IDLE_ANSWER));
             }
         }
@@ -387,8 +396,7 @@ impl PapServer {
                             data: &[],
                         };
                         self.respond_pap(false, source, tid, &reply, now);
-                        self.session = None;
-                        self.events.push_back(PapEvent::ConnectionClosed);
+                        self.end_session();
                     }
                     _ => {}
                 }
@@ -469,7 +477,7 @@ impl PapServer {
 
     /// Serve a waiting client read: printer output when there is any, eof
     /// when the reverse stream ended, or an empty keep-alive once the client
-    /// has been idle.
+    /// has been idle (if [`Self::read_keepalive`] is true).
     fn answer_read(&mut self, now: Micros) {
         let Some(s) = &mut self.session else {
             return;
@@ -478,7 +486,7 @@ impl PapServer {
             return;
         };
         let have_output = !s.stdout.is_empty() || s.eof_queued;
-        let idle = now >= s.last_client_write + READ_IDLE_ANSWER;
+        let idle = self.read_keepalive && now >= s.last_client_write + READ_IDLE_ANSWER;
         if !have_output && !idle {
             return;
         }
@@ -528,6 +536,16 @@ impl PapServer {
             &mut self.conn_ep
         };
         ep.respond(source, tid, ub, d, PAP_MAX_DATA_PER_PACKET, now);
+    }
+
+    /// End the session, and stop retrying any existing pulls to clients
+    fn end_session(&mut self) {
+        if let Some(s) = self.session.take() {
+            if let Some(handle) = s.outstanding_pull {
+                self.conn_ep.cancel(handle);
+            }
+            self.events.push_back(PapEvent::ConnectionClosed);
+        }
     }
 }
 

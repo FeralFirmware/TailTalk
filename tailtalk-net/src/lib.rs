@@ -13,7 +13,7 @@
 //! let (net, mut runner) = tailtalk_net::new(state, my_link);
 //! spawn(async move { runner.run().await });
 //!
-//! let mut printer = Printer::imagewriter(net, "Inky")?;
+//! let mut printer = Printer::imagewriter(net, "Inky", imagewriter::NBP_TYPE)?;
 //! loop {
 //!     match printer.run(&mut uart_tx, &mut uart_rx).await? {
 //!         PrinterEvent::Renamed(name) => save(name).await,
