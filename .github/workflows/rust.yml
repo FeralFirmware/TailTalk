@@ -78,6 +78,8 @@ jobs:
   release:
     runs-on: ${{ matrix.os }}
     strategy:
+      # Allow other releases to continue even if one failed
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     needs: build
@@ -98,10 +100,19 @@ jobs:
         Expand-Archive -Path "$env:TEMP\npcap-sdk.zip" -DestinationPath "C:\npcap-sdk"
         "LIB=C:\npcap-sdk\Lib\x64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
     - name: Install cargo-packager
-      run: cargo install cargo-packager --locked
+      run: cargo install cargo-packager --version 0.11.8 --locked
     - name: Build release
       if: matrix.os == 'ubuntu-latest'
       run: cargo build --release
+    # Workaround for https://github.com/crabnebula-dev/cargo-packager/issues/492
+    - name: Seed an executable AppRun (Linux)
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        dir="$HOME/.cache/.cargo-packager/AppImage"
+        mkdir -p "$dir"
+        curl -fsSL -o "$dir/AppRun-x86_64" \
+          https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+        chmod 755 "$dir/AppRun-x86_64"
     - name: Build AppImage (Linux)
       if: matrix.os == 'ubuntu-latest'
       env:
@@ -170,7 +181,7 @@ jobs:
       # --target only tells it where to look for an already-built binary.
       run: brew install pkg-config fontconfig
     - name: Install cargo-packager
-      run: cargo install cargo-packager --locked
+      run: cargo install cargo-packager --version 0.11.8 --locked
     - name: Download binaries
       uses: actions/download-artifact@v4
       with:
