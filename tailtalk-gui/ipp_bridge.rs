@@ -478,7 +478,7 @@ impl PrinterCaps {
         let give_up = tokio::time::Instant::now() + SW_QUERY_TIMEOUT;
         let mut session = StyleWriterSession::connect(ddp, addr, "TailTalk", Some(give_up)).await?;
         let info = session.query_info().await;
-        let _ = session.abort().await;
+        let _ = session.close().await;
         let info = info?;
         let sw_family = info
             .family()
