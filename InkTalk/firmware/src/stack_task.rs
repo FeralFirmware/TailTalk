@@ -27,7 +27,7 @@ use localtalk::crc::lt_crc;
 use tailtalk_net::printer::{FastClock, PortClock, Printer, PrinterEvent};
 use tailtalk_net::{AppleTalkAddress, Link, Micros, Net, NetState, NodeClass, Platform, Runner, StackConfig};
 
-use crate::config::Role;
+use crate::config::{Config, Role};
 use crate::control::{self, JOB_ACTIVE, NAME_CHANGED, PRINTER_NAME};
 use crate::core1::SharedState;
 use crate::{identify, led, printer, tt_log};
@@ -137,7 +137,7 @@ fn rosc_seed() -> u32 {
 
 /// Bring the node up and start serving `role` as `name`. `baud` is what the
 /// printer port was set to at boot.
-pub fn start(spawner: &Spawner, shared: &'static SharedState, role: Role, name: heapless::String<31>, baud: u32) {
+pub fn start(spawner: &Spawner, shared: &'static SharedState, role: Role, name: heapless::String<31>, nbp_type: &'static str, baud: u32) {
     let state = STATE.init(NetState::new(StackConfig {
         node_class: NodeClass::Server,
         seed: rosc_seed(),
@@ -148,7 +148,7 @@ pub fn start(spawner: &Spawner, shared: &'static SharedState, role: Role, name: 
     let (net, runner) = tailtalk_net::new(state, InkLink { shared });
     let _ = NET.init(net);
     spawner.spawn(defmt::unwrap!(run_node(runner)));
-    spawner.spawn(defmt::unwrap!(serve_printer(shared, net, role, name)));
+    spawner.spawn(defmt::unwrap!(serve_printer(shared, net, role, name, nbp_type)));
     spawner.spawn(defmt::unwrap!(control::run(shared, net, control::Running { role, baud })));
 }
 
@@ -163,12 +163,13 @@ async fn serve_printer(
     net: Net<'static, InkTalk>,
     role: Role,
     name: heapless::String<31>,
+    nbp_type: &'static str,
 ) -> ! {
     let bind = |name: &str| match role {
         // The port follows a Colour StyleWriter's fast mode on HSKi
         // (fast_clock.rs), and a StyleWriter II or 1200's at 230,400 baud.
-        Role::StyleWriter => Printer::stylewriter(net, name, FastClock::Supported),
-        Role::ImageWriter => Printer::imagewriter(net, name),
+        Role::StyleWriter => Printer::stylewriter(net, name, nbp_type, FastClock::Supported),
+        Role::ImageWriter => Printer::imagewriter(net, name, nbp_type),
     };
     // A name that cannot be registered would leave the printer invisible
     // until someone set another from the debug shell, so fall back instead.
@@ -196,7 +197,7 @@ async fn serve_printer(
         identify::set_enabled();
         // The printer is already registered, so a client that turns up now
         // is accepted and its bytes wait in the window until this is done.
-        identify_and_register(&served, &mut tx, &mut rx).await;
+        identify_and_register(shared, &served, &mut tx, &mut rx).await;
     }
     loop {
         // A re-identify may only interrupt `run` between jobs: a write it
@@ -205,7 +206,7 @@ async fn serve_printer(
             match select3(served.run(&mut tx, &mut rx), identify::REPROBE.wait(), identify::retry_due()).await {
                 Either3::First(r) => r,
                 Either3::Second(()) | Either3::Third(()) => {
-                    identify_and_register(&served, &mut tx, &mut rx).await;
+                    identify_and_register(shared, &served, &mut tx, &mut rx).await;
                     continue;
                 }
             }
@@ -243,7 +244,10 @@ async fn serve_printer(
                 }
             }
             Ok(PrinterEvent::NbpTypeChanged(nbp_type)) => {
-                tt_log!("STACK: registered as {}", nbp_type)
+                tt_log!("STACK: registered as {}", nbp_type);
+                if let Err(e) = Config::update_active(shared, |cfg| cfg.set_nbp_type(nbp_type)).await {
+                    tt_log!("STACK: NBP type not saved: {}", e);
+                }
             }
             // Our port can't fail or reach end of stream. This keeps a future
             // one that can from spinning.
@@ -257,13 +261,18 @@ async fn serve_printer(
 
 /// Identify the printer, then register it under the NBP type a Mac looks up
 /// for that model.
-async fn identify_and_register(served: &Printer<'static, InkTalk>, tx: &mut printer::PortTx, rx: &mut printer::PortRx) {
+async fn identify_and_register(shared: &'static SharedState, served: &Printer<'static, InkTalk>, tx: &mut printer::PortTx, rx: &mut printer::PortRx) {
     identify::run(tx, rx).await;
     let Some(nbp_type) = identify::found().nbp_type() else {
         return;
     };
     match served.name_handle().set_type(nbp_type) {
-        Ok(()) => tt_log!("STACK: registered as {}", nbp_type),
+        Ok(()) => {
+            tt_log!("STACK: registered as {}", nbp_type);
+            if let Err(e) = Config::update_active(shared, |cfg| cfg.set_nbp_type(nbp_type)).await {
+                tt_log!("STACK: NBP type not saved: {}", e);
+            }
+        }
         Err(e) => tt_log!("STACK: cannot register as {}: {:?}", nbp_type, e),
     }
 }

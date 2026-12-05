@@ -319,6 +319,7 @@ fn main() -> ! {
     // ── Start Embassy executor on core 0 ────────────────────────────
     let role = cfg.role;
     let name = cfg.name.clone();
+    let nbp_type = cfg.boot_nbp_type();
     let baud = cfg.baud;
     let executor0 = EXECUTOR0.init(Executor::new());
     executor0.run(|spawner| {
@@ -326,7 +327,7 @@ fn main() -> ! {
         spawner.spawn(defmt::unwrap!(usb_run_task(usb_run)));
         spawner.spawn(defmt::unwrap!(debug::run(debug_cdc, &SHARED)));
         spawner.spawn(defmt::unwrap!(rx_dispatch_task(&SHARED)));
-        stack_task::start(&spawner, &SHARED, role, name, baud);
+        stack_task::start(&spawner, &SHARED, role, name, nbp_type, baud);
         spawner.spawn(defmt::unwrap!(printer::tx_run(uart_tx, fast_tx, baud)));
         spawner.spawn(defmt::unwrap!(printer::rx_run(uart_rx, fast_rx)));
         spawner.spawn(defmt::unwrap!(printer::handshake_run()));

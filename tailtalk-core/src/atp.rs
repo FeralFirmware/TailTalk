@@ -398,6 +398,11 @@ impl AtpEndpoint {
             }
         }
     }
+
+    /// Cancels an in-progress transaction by a handle ID
+    pub fn cancel(&mut self, handle: u16) {
+        self.pending.remove(&handle);
+    }
 }
 
 #[cfg(test)]

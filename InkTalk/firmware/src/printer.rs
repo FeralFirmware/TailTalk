@@ -105,6 +105,9 @@ static RX_ERRORS: AtomicU32 = AtomicU32::new(0);
 /// debug shell turns it off for real printing.
 static TRACE: AtomicBool = AtomicBool::new(true);
 
+/// How long the ready line has to stay low before the printer counts as offline.
+const OFFLINE_AFTER_MS: u32 = 5_000;
+
 pub fn trace() -> bool {
     TRACE.load(Ordering::Relaxed)
 }
@@ -397,11 +400,27 @@ pub async fn handshake_run() -> ! {
     // while the printer holds us off.
     let mut blocked: u32 = 0;
     let mut warned = false;
+    let mut low: u32 = 0;
+    let mut offline = false;
+
     loop {
         let fr = embassy_rp::pac::UART0.uartfr().read();
         // On the printer's clock the line is the clock, and a printer that
         // is clocking is ready.
         HANDSHAKE_HIGH.store(fr.cts() || port_clock() == PortClock::PrinterHski, Ordering::Relaxed);
+
+        if !fr.cts() && handshake_gating() && port_clock() != PortClock::PrinterHski {
+            low = low.saturating_add(1);
+        } else {
+            low = 0;
+        }
+        if (low >= OFFLINE_AFTER_MS) != offline {
+            offline = !offline;
+            tt_log!("PRINTER: {}", if offline { "offline" } else { "online" });
+            if let Some(name) = crate::control::PRINTER_NAME.try_get() {
+                name.set_offline(offline);
+            }
+        }
 
         if fr.busy() {
             blocked = blocked.saturating_add(1);

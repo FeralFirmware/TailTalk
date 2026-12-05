@@ -17,6 +17,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::Timer;
 
 use crate::core1::{PARKED, PARK_REQUEST, SharedState};
+use tailtalk_core::{imagewriter, stylewriter};
 
 pub const FLASH_SIZE: usize = 2 * 1024 * 1024;
 pub const CONFIG_OFFSET: u32 = (FLASH_SIZE - 4096) as u32;
@@ -63,6 +64,14 @@ impl Role {
             Role::ImageWriter => "imagewriter",
         }
     }
+
+    /// The NBP types this role registers under, the boot default first.
+    pub const fn nbp_types(self) -> &'static [&'static str] {
+        match self {
+            Role::StyleWriter => &[stylewriter::NBP_TYPE, stylewriter::NBP_TYPE_1200],
+            Role::ImageWriter => &[imagewriter::NBP_TYPE, imagewriter::NBP_TYPE_LQ],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +80,8 @@ pub struct Config {
     /// NBP object name: a Str31, like the adapters we emulate.
     pub name: heapless::String<31>,
     pub baud: u32,
+    /// The NBP type the printer last identified as, registered at boot.
+    pub nbp_type: &'static str,
 }
 
 impl Default for Config {
@@ -81,11 +92,35 @@ impl Default for Config {
             // A StyleWriter talks at 57600 baud, and the default role is
             // StyleWriter, so default the port to match.
             baud: 57_600,
+            // The default NBP type for if we have no saved config
+            nbp_type: stylewriter::NBP_TYPE,
         }
     }
 }
 
 impl Config {
+    /// All the possible NBP types InkTalk supports advertising itself under
+    const NBP_TYPES: [&'static str; 4] = [
+        imagewriter::NBP_TYPE,
+        imagewriter::NBP_TYPE_LQ,
+        stylewriter::NBP_TYPE,
+        stylewriter::NBP_TYPE_1200,
+    ];
+
+    /// What NBP type to use at boot up - either the currently saved one if it belongs
+    /// to the current role, or the default.
+    pub fn boot_nbp_type(&self) -> &'static str {
+        let types = self.role.nbp_types();
+        types.iter().copied().find(|&t| t == self.nbp_type).unwrap_or(types[0])
+    }
+
+    /// Sets the NBP type to use at next boot up
+    pub fn set_nbp_type(&mut self, nbp_type: &'static str) -> bool {
+        let changed = self.nbp_type != nbp_type;
+        self.nbp_type = nbp_type;
+        changed
+    }
+
     fn to_block(&self) -> [u8; BLOCK_LEN] {
         let mut b = [0xFFu8; BLOCK_LEN];
         b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -94,6 +129,7 @@ impl Config {
         b[6] = self.name.len() as u8;
         b[7..7 + self.name.len()].copy_from_slice(self.name.as_bytes());
         b[40..44].copy_from_slice(&self.baud.to_le_bytes());
+        b[44] = Self::NBP_TYPES.iter().position(|&t| t == self.nbp_type).map_or(0xFF, |i| i as u8);
         b
     }
 
@@ -112,7 +148,26 @@ impl Config {
         if !BAUD_RANGE.contains(&baud) {
             return None;
         }
-        Some(Self { role, name, baud })
+        let nbp_type = Self::NBP_TYPES
+            .get(usize::from(b[44]))
+            .copied()
+            .unwrap_or(role.nbp_types()[0]);
+
+        Some(Self { role, name, baud, nbp_type })
+    }
+
+    /// Apply `change` to the active config, then save it to flash if the config changes
+    pub async fn update_active(shared: &'static SharedState,
+                               change: impl FnOnce(&mut Config) -> bool) -> Result<(), &'static str> {
+        let cfg = {
+            let mut guard = ACTIVE.lock().await;
+            let Some(cfg) = guard.as_mut() else { return Ok(()) };
+            if !change(cfg) {
+                return Ok(());
+            }
+            cfg.clone()
+        };
+        save(shared, &cfg).await
     }
 }
 
