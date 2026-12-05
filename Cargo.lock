@@ -134,7 +134,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aep-echo-example"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "afp-server-example"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "clap",
  "tailtalk",
@@ -3229,7 +3229,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "iw-print-example"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3923,7 +3923,7 @@ checksum = "308d96db8debc727c3fd9744aac51751243420e46edf401010908da7f8d5e57c"
 
 [[package]]
 name = "nbp-lookup-example"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4478,7 +4478,7 @@ checksum = "13c45bb4a6ae1280ec0803b1ef9d3455eb50f01efbbe1447ab020f1d54fba9d8"
 
 [[package]]
 name = "pap-capture-example"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4491,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "pap-print-example"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6381,7 +6381,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -6411,7 +6411,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-core"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "tailtalk",
  "tailtalk-packets",
@@ -6420,7 +6420,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-daemon"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6439,7 +6439,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-gui"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6471,7 +6471,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-net"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "embassy-futures",
  "embassy-sync",
@@ -6484,7 +6484,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-packets"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "assert_hex",
  "bitflags 2.13.2",
@@ -6497,7 +6497,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-proto"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "prost",

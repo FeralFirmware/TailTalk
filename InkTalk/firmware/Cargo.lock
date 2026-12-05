@@ -1545,14 +1545,14 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-core"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "tailtalk-packets",
 ]
 
 [[package]]
 name = "tailtalk-net"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "embassy-futures",
  "embassy-sync",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-packets"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
