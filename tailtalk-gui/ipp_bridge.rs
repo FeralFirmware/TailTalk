@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, atomic::{AtomicU32, Ordering}},
     time::{Duration, Instant},
 };
-
+use anyhow::Context;
 use axum::{Router, body::Bytes, extract::{Path, State}, routing::post};
 use ipp::{parser::IppParser, prelude::*, reader::IppReader, value::IppName};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -25,7 +25,7 @@ use tailtalk::{
     adsp::AdspAddress,
     atp::{Atp, AtpAddress},
     ddp::DdpHandle,
-    imagewriter::{self, ImageWriter, ImageWriterModel, IdentifiedModel, ImageWriterStatus},
+    imagewriter::{self, ImageWriter, ImageWriterModel, IdentifiedModel},
     nbp::NbpHandle,
     pap::PapClient,
     stylewriter::{
@@ -218,7 +218,17 @@ enum PrinterKind {
     /// Apple ImageWriter II driven over PAP (NBP type "ImageWriter"). No
     /// PostScript interpreter, so every job is rasterised by Ghostscript rather
     /// than handed to the printer as-is.
-    ImageWriter,
+    ImageWriter(ImageWriterModel),
+}
+
+impl PrinterKind {
+    /// How often a printer of this type has its capabilities re-checked.
+    const fn recheck_interval(self) -> Duration {
+        match self {
+            PrinterKind::ImageWriter(_) => Duration::from_secs(60),
+            PrinterKind::LaserWriter | PrinterKind::StyleWriter => Duration::from_secs(120),
+        }
+    }
 }
 
 /// StyleWriters print at a fixed 360 dpi. Each family has its own margins,
@@ -393,7 +403,7 @@ impl IwProfile {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct PrinterCaps {
     vertical_dpi: u32,
     horizontal_dpi: u32,
@@ -405,8 +415,6 @@ struct PrinterCaps {
     tray_sources: Vec<String>,
     /// Which StyleWriter print path to take. Only read for StyleWriters.
     sw_family: StyleWriterFamily,
-    /// Which ImageWriter print path to take (II or LQ - the OG we can treat as a b+w IW II)
-    iw_family: ImageWriterModel,
 }
 
 impl Default for PrinterCaps {
@@ -419,23 +427,17 @@ impl Default for PrinterCaps {
             media_default: "na_letter_8.5x11in".to_string(),
             tray_sources: vec!["main".into(), "manual".into()],
             sw_family: StyleWriterFamily::default(),
-            iw_family: ImageWriterModel::default(),
         }
     }
 }
 
 impl PrinterCaps {
-    /// Creates a PrinterCaps for an ImageWriter based on a queried PAPStatus value and a self_id response from
-    /// the printer, if one was received.
-    fn imagewriter(model: ImageWriterModel, status: &ImageWriterStatus, self_id: Option<&IdentifiedModel>) -> Self {
+    /// Creates a PrinterCaps for an ImageWriter based on a self-ID response
+    fn imagewriter(model: ImageWriterModel, self_id: IdentifiedModel) -> Self {
         // TODO: Expose the discovered bin counts as additional media trays for IPP clients to use
-        let (ribbon, _bins) = match self_id {
-            Some(id) => (id.colour_ribbon(), id.sheet_feeder().map_or(0, |f| f.bins())),
-            None if model.status_reports_options() => (status.color_ribbon(), u8::from(status.sheet_feeder())),
-            None => (false, 0),
-        };
+        let _bins = self_id.sheet_feeder().map_or(0, |f| f.bins());
         Self {
-            color: ribbon && IwProfile::of(model).has_color(),
+            color: self_id.colour_ribbon() && IwProfile::of(model).has_color(),
             ..Self::from(model)
         }
     }
@@ -443,11 +445,8 @@ impl PrinterCaps {
     /// Connects to an ImageWriter at the specified address and attempts to query both its
     /// status word via PAP, and via a self-ID query (If the printer was not marked as busy).
     /// 
-    /// Returns Ok(None) if we connected OK but it was marked as busy, and Ok(Some(Self)) otherwise.
-    /// Read an ImageWriter's status and, if it's free, ask for its self-ID.
-    /// `Ok(None)` when it's busy, so discovery can try again next cycle rather
-    /// than registering it with guessed caps.
-    async fn query_imagewriter(ddp: &DdpHandle, addr: AtpAddress, model: ImageWriterModel) -> anyhow::Result<Option<Self>> {
+    /// Returns an error if the printer is marked as busy or failed to respond to our Self-ID query.
+    async fn query_imagewriter(ddp: &DdpHandle, addr: AtpAddress, model: ImageWriterModel) -> anyhow::Result<Self> {
         let status = ImageWriter::status_of(ddp, addr).await?;
 
         tracing::info!(
@@ -460,28 +459,179 @@ impl PrinterCaps {
         );
 
         if status.busy() {
-            return Ok(None);
+            anyhow::bail!("printer busy");
         }
 
-        let self_id = ImageWriter::self_id(ddp, addr).await.unwrap_or_else(|e| {
-            tracing::warn!("IPP bridge: ImageWriter self-ID failed ({e})");
-            None
-        });
+        let self_id = ImageWriter::self_id(ddp, addr)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no self-ID reply"))?;
 
         tracing::info!("IPP bridge: ImageWriter self-id: {self_id:?}");
 
-        Ok(Some(Self::imagewriter(model, &status, self_id.as_ref())))
+        Ok(Self::imagewriter(model, self_id))
+    }
+
+    /// Query a StyleWriter's model and installed cartridge over a short-lived
+    /// ADSP session (no page is fed). Propagates [`PrinterBusy`] so the caller
+    /// can defer registration instead of guessing.
+    async fn query_stylewriter(ddp: &DdpHandle, addr: AdspAddress) -> anyhow::Result<Self> {
+        let give_up = tokio::time::Instant::now() + SW_QUERY_TIMEOUT;
+        let mut session = StyleWriterSession::connect(ddp, addr, "TailTalk", Some(give_up)).await?;
+        let info = session.query_info().await;
+        let _ = session.abort().await;
+        let info = info?;
+        let sw_family = info
+            .family()
+            .ok_or_else(|| anyhow::anyhow!("the printer identifies as '{}', which is no StyleWriter", info.identity))?;
+
+        tracing::info!(
+            "IPP bridge: StyleWriter identity '{}' submodel {:?} cartridge={}",
+            info.identity,
+            info.submodel,
+            if info.color_cartridge { "color" } else { "black" },
+        );
+
+        Ok(PrinterCaps {
+            vertical_dpi: SW_DPI,
+            horizontal_dpi: SW_DPI,
+            color: info.color_capable(),
+            model: info.model_name().to_string(),
+            media_default: "na_letter_8.5x11in".to_string(),
+            tray_sources: vec!["main".into()],
+            sw_family,
+        })
+    }
+
+    /// Query printer capabilities via the PostScript Query Protocol.
+    async fn query_laserwriter(ddp: &DdpHandle, addr: AtpAddress) -> anyhow::Result<Self> {
+        let job =
+            "%!PS-Adobe-3.0\n\
+             %%EndComments\n\
+             errordict /handleerror {} put\n\
+             /printval {\n\
+               dup type /arraytype eq {\n\
+                 { dup type /stringtype eq { print } { 20 string cvs print } ifelse ( ) print } forall\n\
+                 (\\n) print\n\
+               } { = } ifelse\n\
+             } def\n\
+             { statusdict /product get printval } stopped { (error) = } if\n\
+             { version printval } stopped { (error) = } if\n\
+             { statusdict /revision get printval } stopped { (error) = } if\n\
+             { statusdict /resolution get printval } stopped { currentpagedevice /HWResolution get 0 get printval } if\n\
+             { statusdict begin ramsize end printval } stopped { (error) = } if\n\
+             { statusdict begin pagecount end printval } stopped { (error) = } if\n\
+             { currentpagedevice /PageSize get printval } stopped { (error) = } if\n\
+             { statusdict /appletalktype get printval } stopped { (error) = } if\n\
+             { currentpagedevice /ColorDevice get = } stopped { false = } if\n\
+             { currentpagedevice /InputAttributes get length = } stopped { 1 = } if\n\
+             { currentpagedevice /ManualFeed known = } stopped { false = } if\n\
+             flush\n\
+             %%EOF\n";
+
+        let result: anyhow::Result<PrinterCaps> = async {
+            let (_, req, resp) = Atp::spawn(ddp, None).await;
+            let mut client = PapClient::new(req, resp);
+            client.connect(addr).await?;
+            client.print_stream(Cursor::new(job.as_bytes())).await?;
+            let response_bytes = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.read_response(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("PAP query timed out"))??;
+            client.close().await?;
+
+            let response = String::from_utf8_lossy(&response_bytes);
+            let mut lines = response.lines().filter(|l| !l.trim_start().starts_with("%%["));
+
+            // Line 0: product name
+            let raw_model = lines.next().unwrap_or("").trim().to_string();
+            let model = raw_model.trim_matches(|c| c == '(' || c == ')').to_string();
+
+            let _ = lines.next(); // Line 1: PS version
+            let _ = lines.next(); // Line 2: firmware revision
+
+            // Line 3: resolution (integer, or "w h" array)
+            let resolution_line = lines.next().unwrap_or("300").trim().to_string();
+            let dpi = resolution_line.split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(300);
+
+            let _ = lines.next(); // Line 4: RAM
+            let _ = lines.next(); // Line 5: page count
+
+            // Line 6: page size in points
+            let page_size_line = lines.next().unwrap_or("").trim().to_string();
+            let media_default = parse_pts_to_media(&page_size_line)
+                .to_string();
+
+            let _ = lines.next(); // Line 7: AppleTalk type
+
+            // Line 8: ColorDevice
+            let color = lines.next().unwrap_or("false").trim() == "true";
+
+            // Line 9: InputAttributes length (cassette count)
+            let cassette_count = lines.next().unwrap_or("1").trim()
+                .parse::<u32>().unwrap_or(1);
+
+            // Line 10: ManualFeed supported
+            let has_manual = lines.next().unwrap_or("false").trim() == "true";
+
+            let mut tray_sources: Vec<String> = Vec::new();
+            if cassette_count >= 1 { tray_sources.push("main".into()); }
+            if cassette_count >= 2 { tray_sources.push("alternate".into()); }
+            if has_manual           { tray_sources.push("manual".into()); }
+            if tray_sources.is_empty() { tray_sources.push("main".into()); }
+
+            Ok(PrinterCaps {
+                vertical_dpi: dpi,
+                horizontal_dpi: dpi,
+                color,
+                model: if model.is_empty() || model == "error" {
+                    "LaserWriter".to_string()
+                } else {
+                    model
+                },
+                media_default,
+                tray_sources,
+                ..PrinterCaps::default()
+            })
+        }
+        .await;
+
+        result
+    }
+
+    #[allow(dead_code)]
+    fn urf_string(&self) -> String {
+        // CP1 = sRGB profile 1 (required by AirPrint spec; CP255 is not valid).
+        // We always advertise SRGB24 so iOS sends color jobs; ghostscript converts to mono.
+        format!("W8,SRGB24,CP1,RS{}", self.vertical_dpi.max(self.horizontal_dpi))
+    }
+
+    async fn query(ddp: &DdpHandle, kind: PrinterKind, addr: ServiceAddress) -> anyhow::Result<Self> {
+        match kind {
+            PrinterKind::LaserWriter => Self::query_laserwriter(ddp, addr.into()).await,
+            PrinterKind::StyleWriter => Self::query_stylewriter(ddp, addr.into()).await,
+            PrinterKind::ImageWriter(model) => Self::query_imagewriter(ddp, addr.into(), model).await,
+        }
     }
 }
 
 #[derive(Clone)]
 struct Printer {
+    /// The name of the printer on AppleTalk
     name: String,
     kind: PrinterKind,
     addr: ServiceAddress,
     key: String,
     mdns_fullname: String,
     caps: PrinterCaps,
+    /// The name of the printer on IPP/mDNS
+    ipp_name: String,
+    /// The last point in time we queried the capabilities of this printer
+    caps_checked: Instant,
 }
 
 impl Printer {
@@ -498,7 +648,7 @@ impl Printer {
     fn margins(&self, width: i32) -> Option<(i32, i32, i32, i32)> {
         match self.kind {
             PrinterKind::StyleWriter => Some(stylewriter_margins_hmm(width, self.caps.sw_family)),
-            PrinterKind::ImageWriter => Some(self.iw_profile().margins(width)),
+            PrinterKind::ImageWriter(model) => Some(IwProfile::of(model).margins(width)),
             PrinterKind::LaserWriter => None,
         }
     }
@@ -508,8 +658,8 @@ impl Printer {
         match self.kind {
             PrinterKind::StyleWriter if self.caps.color => &["auto", "color", "monochrome", "bi-level"],
             PrinterKind::StyleWriter => &["monochrome", "bi-level"],
-            PrinterKind::ImageWriter if self.caps.color => &["auto", "color", "monochrome"],
-            PrinterKind::ImageWriter => &["monochrome"],
+            PrinterKind::ImageWriter(_) if self.caps.color => &["auto", "color", "monochrome"],
+            PrinterKind::ImageWriter(_) => &["monochrome"],
             PrinterKind::LaserWriter => &["auto", "color", "monochrome"],
         }
     }
@@ -517,8 +667,8 @@ impl Printer {
     /// The default color choice chosen for end users (exposed as IPP value `print-color-mode-default`)
     fn color_mode_default(&self) -> &'static str {
         match self.kind {
-            PrinterKind::StyleWriter | PrinterKind::ImageWriter if self.caps.color => "auto",
-            PrinterKind::StyleWriter | PrinterKind::ImageWriter | PrinterKind::LaserWriter => "monochrome",
+            PrinterKind::StyleWriter | PrinterKind::ImageWriter(_) if self.caps.color => "auto",
+            PrinterKind::StyleWriter | PrinterKind::ImageWriter(_) | PrinterKind::LaserWriter => "monochrome",
         }
     }
 
@@ -529,7 +679,7 @@ impl Printer {
     fn qualities(&self) -> &'static [i32] {
         match self.kind {
             PrinterKind::LaserWriter | PrinterKind::StyleWriter => &[3, 4, 5],
-            PrinterKind::ImageWriter => &[4],
+            PrinterKind::ImageWriter(_) => &[4],
         }
     }
 
@@ -538,14 +688,14 @@ impl Printer {
     fn pages_per_minute(&self) -> i32 {
         match self.kind {
             PrinterKind::LaserWriter => 4,
-            PrinterKind::StyleWriter | PrinterKind::ImageWriter => 1,
+            PrinterKind::StyleWriter | PrinterKind::ImageWriter(_) => 1,
         }
     }
 
     /// The different paper media options offered for this printer (exposed as IPP value `media`).
     fn media_supported(&self) -> Vec<&'static str> {
         match self.kind {
-            PrinterKind::LaserWriter | PrinterKind::ImageWriter => STANDARD_MEDIA.to_vec(),
+            PrinterKind::LaserWriter | PrinterKind::ImageWriter(_) => STANDARD_MEDIA.to_vec(),
             PrinterKind::StyleWriter => STANDARD_MEDIA
                 .iter()
                 .chain(STYLEWRITER_EXTRA_MEDIA)
@@ -555,17 +705,13 @@ impl Printer {
         }
     }
 
-    /// The rendering profile. Only meaningful for an ImageWriter.
-    fn iw_profile(&self) -> &'static IwProfile {
-        IwProfile::of(self.caps.iw_family)
-    }
-
     /// Build an ImageWriter print job from the request and this printer's caps.
     /// TODO: Refactor me - most of these args belong more in a "Job" kinda struct that we can then
     /// reshare with the StyleWriter code.
     #[allow(clippy::too_many_arguments)]
     fn imagewriter_job(
         &self,
+        model: ImageWriterModel,
         job: Arc<Mutex<JobRecord>>,
         ddp: DdpHandle,
         doc: Vec<u8>,
@@ -578,24 +724,37 @@ impl Printer {
         let media_pts = job_media_pts(parsed, &self.caps.media_default);
         let wants_color = job_color_mode(parsed).as_deref() != Some("monochrome");
         tracing::info!(
-            "IPP: ImageWriter job {job_id}: model={:?} media={media_pts:?}pt wants_color={wants_color}",
-            self.caps.iw_family,
+            "IPP: ImageWriter job {job_id}: model={model:?} media={media_pts:?}pt wants_color={wants_color}",
         );
         ImageWriterJob {
             job,
             ddp,
             addr: self.addr.into(),
-            profile: self.iw_profile(),
+            profile: IwProfile::of(model),
             doc,
             fmt,
             media_pts,
             wants_color,
-            model: self.caps.iw_family,
+            model,
             caps_color: self.caps.color,
             job_lock,
             job_id,
             _active_guard: active_guard,
         }
+    }
+
+    /// Returns true if the printer's capabilities should be requeried
+    fn recheck_due(&self) -> bool {
+        self.caps_checked.elapsed() >= self.kind.recheck_interval()
+    }
+
+    /// Stores a new set of printer capabilities, resets the time and returns true
+    /// if they changed at all.
+    fn update_caps(&mut self, caps: PrinterCaps) -> bool {
+        self.caps_checked = Instant::now();
+        let changed = self.caps != caps;
+        self.caps = caps;
+        changed
     }
 }
 
@@ -672,9 +831,12 @@ impl Drop for PrintingGuard {
     }
 }
 
-struct BridgeState {
-    printers: Arc<RwLock<Vec<Printer>>>,
+pub(crate) struct BridgeState {
+    printers: RwLock<Vec<Printer>>,
     ddp: DdpHandle,
+    nbp: NbpHandle,
+    mdns: ServiceDaemon,
+    bridged_names: crate::lw_bridge::BridgedNames,
     jobs: RwLock<HashMap<u32, Arc<Mutex<JobRecord>>>>,
     next_job_id: AtomicU32,
     start_time: Instant,
@@ -687,107 +849,301 @@ struct BridgeState {
     job_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
-pub async fn run(
-    nbp: NbpHandle,
-    ddp: DdpHandle,
-    token: CancellationToken,
-    bridged_names: crate::lw_bridge::BridgedNames,
-) {
-    let printers: Arc<RwLock<Vec<Printer>>> = Arc::new(RwLock::new(Vec::new()));
-
-    let mdns = match ServiceDaemon::new() {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::error!("IPP bridge: failed to create mDNS daemon: {e}");
-            return;
-        }
-    };
-
-    let active: Arc<ActivePrinters> = Arc::new(ActivePrinters::default());
-
-    let ddp2 = ddp.clone();
-    let nbp2 = nbp.clone();
-    let printers2 = printers.clone();
-    let mdns2 = mdns.clone();
-    let token2 = token.clone();
-    let bridged2 = bridged_names.clone();
-    let active2 = active.clone();
-
-    discover(&nbp, &ddp, &printers, &mdns, &bridged_names, &active).await;
-
-    let state = Arc::new(BridgeState {
-        printers: printers.clone(),
-        ddp,
-        jobs: RwLock::new(HashMap::new()),
-        next_job_id: AtomicU32::new(1),
-        start_time: Instant::now(),
-        active,
-        job_locks: std::sync::Mutex::new(HashMap::new()),
-    });
-
-    let app = Router::new()
-        .route("/ipp/{key}", post(handle_ipp))
-        .fallback(|uri: axum::http::Uri, method: axum::http::Method, body: Bytes| async move {
-            tracing::warn!("IPP: unmatched request {method} {uri} ({} bytes)", body.len());
-            axum::response::Response::builder().status(404).body(axum::body::Body::empty()).unwrap()
+impl BridgeState {
+    /// Creates a new bridge and attempts to fire up the mDNS handling daemon.
+    pub(crate) fn new(nbp: NbpHandle, ddp: DdpHandle,
+                      bridged_names: crate::lw_bridge::BridgedNames) -> anyhow::Result<Self> {
+        let mdns = ServiceDaemon::new().context("failed to create mDNS daemon")?;
+        Ok(Self {
+            printers: RwLock::new(Vec::new()),
+            ddp,
+            nbp,
+            mdns,
+            bridged_names,
+            jobs: RwLock::new(HashMap::new()),
+            next_job_id: AtomicU32::new(1),
+            start_time: Instant::now(),
+            active: Arc::new(ActivePrinters::default()),
+            job_locks: std::sync::Mutex::new(HashMap::new()),
         })
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(state);
+    }
 
-    let listener = match tokio::net::TcpListener::bind("0.0.0.0:8631").await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("IPP bridge: failed to bind port 8631: {e}");
-            return;
+    /// Starts discovering and sharing printers via IPP until `token` is cancelled.
+    pub(crate) async fn run(self, token: CancellationToken) {
+        let state = Arc::new(self);
+        state.discover().await;
+        if let Err(e) = state.serve(token).await {
+            tracing::error!("IPP bridge: {e:#}");
         }
-    };
+        state.shutdown().await;
+    }
 
-    tracing::info!("IPP bridge: listening on port 8631");
+    async fn serve(self: &Arc<Self>, token: CancellationToken) -> anyhow::Result<()> {
+        let app = Router::new()
+            .route("/ipp/{key}", post(handle_ipp))
+            .fallback(|uri: axum::http::Uri, method: axum::http::Method, body: Bytes| async move {
+                tracing::warn!("IPP: unmatched request {method} {uri} ({} bytes)", body.len());
+                axum::response::Response::builder().status(404).body(axum::body::Body::empty()).unwrap()
+            })
+            .layer(axum::extract::DefaultBodyLimit::disable())
+            .with_state(Arc::clone(self));
 
-    tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:8631")
+            .await
+            .context("failed to bind port 8631")?;
+        tracing::info!("IPP bridge: listening on port 8631");
+
+        tokio::spawn(Arc::clone(self).discovery_loop(token.clone()));
+
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { token.cancelled().await })
+            .await?;
+        Ok(())
+    }
+
+    async fn discovery_loop(self: Arc<Self>, token: CancellationToken) {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.tick().await;
         loop {
             tokio::select! {
-                _ = token2.cancelled() => break,
+                _ = token.cancelled() => break,
                 _ = interval.tick() => {
-                    discover(&nbp2, &ddp2, &printers2, &mdns2, &bridged2, &active2).await
+                    self.discover().await;
+                    self.recheck_printers().await;
+                },
+            }
+        }
+    }
+
+    async fn discover(&self) {
+        // (kind, NBP type pattern) for each supported printer family.
+        let lookups: [(PrinterKind, &str); _] = [
+            (PrinterKind::LaserWriter, "=:LaserWriter@*"),
+            (PrinterKind::StyleWriter, "=:ColorStyleWriter2400AT@*"),
+            (PrinterKind::StyleWriter, "=:StyleWriter1200AT@*"),
+            (PrinterKind::ImageWriter(ImageWriterModel::II), "=:ImageWriter@*"),
+            (PrinterKind::ImageWriter(ImageWriterModel::LQ), "=:LQ@*"),
+        ];
+
+        let entities: Vec<(PrinterKind, EntityName)> = lookups
+            .iter()
+            .filter_map(|(kind, pattern)| match (*pattern).try_into() {
+                Ok(e) => Some((*kind, e)),
+                Err(e) => { tracing::error!("IPP bridge: bad entity name '{pattern}': {e}"); None }
+            })
+            .collect();
+
+        let mut tuples: Vec<(PrinterKind, tailtalk_packets::nbp::NbpTuple)> = Vec::new();
+        // If the lookup errors, keep the existing registrations rather than
+        // pruning them on a transient failure.
+        let mut lookup_ok: Vec<PrinterKind> = Vec::new();
+        // Every name pattern goes out in one concurrent batch, sharing a single
+        // NBP reply-collection window.
+        let names: Vec<EntityName> = entities.iter().map(|(_, e)| e.clone()).collect();
+        match self.nbp.lookup_many(names).await {
+            Ok(results) => {
+                for ((kind, _), found) in entities.iter().zip(results) {
+                    tracing::info!("IPP bridge: found {} {kind:?}(s)", found.len());
+                    lookup_ok.push(*kind);
+                    tuples.extend(found.into_iter().map(|t| (*kind, t)));
+                }
+            }
+            Err(e) => tracing::warn!("IPP bridge: NBP lookup failed: {e}"),
+        }
+
+        // Names lw_bridge registered are modern IPP devices already on mDNS;
+        // re-exporting them here would advertise a duplicate.
+        {
+            let bridged = self.bridged_names.lock().unwrap();
+            tuples.retain(|(_, t)| !bridged.contains(&(t.entity_name.object.to_utf8_string(), t.socket_number)));
+        }
+
+        let new_keys: HashSet<String> = tuples.iter()
+            .filter_map(|(kind, t)| {
+                let name = t.entity_name.object.to_utf8_string();
+                (!make_key(&name).is_empty())
+                    .then(|| printer_key(*kind, &name, t.service_address()))
+            })
+            .collect();
+
+        // Prune vanished printers under a short-lived write lock, then release it:
+        // PrinterCaps::query can block for over a minute on a busy/unreachable
+        // printer, and every IPP handler takes printers.read() first.
+        let mut current_keys: HashSet<String> = {
+            let mut current = self.printers.write().await;
+            current.retain(|p| {
+                // A printer we are printing to may go quiet on NBP for the whole
+                // job, so keep it registered until the job has been done a while.
+                if new_keys.contains(&p.key) || !lookup_ok.contains(&p.kind) {
+                    true
+                } else if self.active.protected(&p.key) {
+                    tracing::debug!("IPP bridge: '{}' missed a lookup but has a job on it", p.name);
+                    true
+                } else {
+                    if let Ok(rx) = self.mdns.unregister(&p.mdns_fullname) { drop(rx); }
+                    false
+                }
+            });
+            current.iter().map(|p| p.key.clone()).collect()
+        };
+
+        // Names that appear on more than one device this cycle. The mDNS instance
+        // name must be unique, so those get disambiguated by address below.
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for (_, t) in &tuples {
+            *name_counts
+                .entry(t.entity_name.object.to_utf8_string())
+                .or_default() += 1;
+        }
+
+        for (kind, tuple) in &tuples {
+            let kind = *kind;
+            let name = tuple.entity_name.object.to_utf8_string();
+            let addr = tuple.service_address();
+            let key = printer_key(kind, &name, addr);
+            if make_key(&name).is_empty() || current_keys.contains(&key) {
+                continue;
+            }
+
+            let caps = match (kind, PrinterCaps::query(&self.ddp, kind, addr).await) {
+                (_, Ok(caps)) => caps,
+                (PrinterKind::LaserWriter, Err(e)) => {
+                    tracing::warn!("IPP bridge: caps query failed ({e}), using defaults");
+                    PrinterCaps::default()
+                }
+                // Someone is printing, or the printer is off or not
+                // answering, so retry on the next discovery cycle. Each
+                // StyleWriter series takes its own commands and page
+                // geometry, so there are no caps to guess with.
+                (PrinterKind::StyleWriter, Err(e)) if e.downcast_ref::<PrinterBusy>().is_some() => {
+                    tracing::info!("IPP bridge: StyleWriter '{name}' is busy, deferring registration");
+                    continue;
+                }
+                (PrinterKind::StyleWriter, Err(e)) => {
+                    tracing::warn!("IPP bridge: StyleWriter caps query for '{name}' failed ({e}), deferring registration");
+                    continue;
+                }
+                (PrinterKind::ImageWriter(_), Err(e)) => {
+                    tracing::info!("IPP bridge: ImageWriter '{name}' not registered ({e}), retrying next cycle");
+                    continue;
+                }
+            };
+
+            // When two devices share a name, the mDNS instance name (which must be
+            // unique) gets an address tag so both show up; unique names stay clean.
+            let instance_name = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
+                format!("{name} ({}-{})", addr.network_number, addr.node_number)
+            } else {
+                name.clone()
+            };
+
+            let mut printer = Printer {
+                name, kind, addr, key, caps,
+                ipp_name: instance_name,
+                mdns_fullname: String::new(),
+                caps_checked: Instant::now(),
+            };
+            if let Err(e) = self.advertise(&mut printer) {
+                tracing::warn!("IPP bridge: can't advertise '{}': {e:#}", printer.name);
+                continue;
+            }
+            tracing::info!(
+                "IPP bridge: registered '{}' → /ipp/{} ({}x{}dpi, color={}, default={})",
+                printer.name, printer.key, printer.caps.horizontal_dpi, printer.caps.vertical_dpi,
+                printer.caps.color, printer.caps.media_default,
+            );
+            current_keys.insert(printer.key.clone());
+            self.printers.write().await.push(printer);
+        }
+    }
+
+    /// Announce `printer` over mDNS, or re-announce it with its current caps.
+    fn advertise(&self, printer: &mut Printer) -> anyhow::Result<()> {
+        let hostname = format!("tailtalk-{}.local.", printer.key);
+        let rp = format!("ipp/{}", printer.key);
+        let product = format!("({})", printer.caps.model);
+
+        #[cfg(not(target_os = "windows"))]
+        let urf = printer.caps.urf_string();
+
+        let mut props: Vec<(&str, &str)> = vec![
+            ("rp", rp.as_str()),
+            ("ty", printer.name.as_str()),
+            ("product", product.as_str()),
+            ("Color", if printer.caps.color { "T" } else { "F" }),
+            ("qtotal", "1"),
+            ("txtvers", "1"),
+        ];
+        #[cfg(not(target_os = "windows"))]
+        {
+            props.push(("pdl", "image/urf,application/pdf,application/postscript"));
+            props.push(("URF", urf.as_str()));
+        }
+        #[cfg(target_os = "windows")]
+        props.push(("pdl", "application/pdf,application/postscript"));
+
+        let addrs = Self::local_ipv4_addrs();
+        let info = ServiceInfo::new("_universal._sub._ipp._tcp.local.", &printer.ipp_name, &hostname,
+                                    addrs.as_slice(), 8631u16, &props[..])
+            .context("bad mDNS service info")?;
+        let fullname = info.get_fullname().to_string();
+        self.mdns.register(info).context("mDNS register failed")?;
+        printer.mdns_fullname = fullname;
+        Ok(())
+    }
+
+    /// Non-loopback IPv4 addresses; avoids 127.0.0.1 appearing in mDNS advertisements.
+    fn local_ipv4_addrs() -> Vec<IpAddr> {
+        if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|iface| !iface.is_loopback())
+            .filter_map(|iface| {
+                if let if_addrs::IfAddr::V4(ref v4) = iface.addr {
+                    Some(IpAddr::V4(v4.ip))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Re-query printers that are due a re-check, and re-announce any whose caps changed.
+    async fn recheck_printers(&self) {
+        let due: Vec<(String, PrinterKind, ServiceAddress)> = self.printers.read().await.iter()
+            .filter(|p| p.recheck_due() && !self.active.protected(&p.key))
+            .map(|p| (p.key.clone(), p.kind, p.addr))
+            .collect();
+
+        for (key, kind, addr) in due {
+            let caps = match PrinterCaps::query(&self.ddp, kind, addr).await {
+                Ok(caps) => caps,
+                Err(e) => {
+                    tracing::debug!("IPP bridge: re-check of {key} failed ({e})");
+                    continue;
+                }
+            };
+            let mut printers = self.printers.write().await;
+            let Some(p) = printers.iter_mut().find(|p| p.key == key) else { continue };
+            if p.update_caps(caps) {
+                tracing::info!("IPP bridge: '{}' caps changed (color={}), re-announcing", p.name, p.caps.color);
+                if let Err(e) = self.advertise(p) {
+                    tracing::warn!("IPP bridge: can't re-advertise '{}': {e:#}", p.name);
                 }
             }
         }
-    });
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move { token.cancelled().await })
-        .await
-        .ok();
-
-    let lock = printers.read().await;
-    for p in lock.iter() {
-        if let Ok(rx) = mdns.unregister(&p.mdns_fullname) {
-            drop(rx);
-        }
     }
-    drop(lock);
-    // Stop the mdns-sd background thread; dropping the handle alone leaks it,
-    // and the bridge is respawned with a fresh daemon on every server start.
-    let _ = mdns.shutdown();
-}
 
-/// Non-loopback IPv4 addresses; avoids 127.0.0.1 appearing in mDNS advertisements.
-fn local_ipv4_addrs() -> Vec<IpAddr> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|iface| !iface.is_loopback())
-        .filter_map(|iface| {
-            if let if_addrs::IfAddr::V4(ref v4) = iface.addr {
-                Some(IpAddr::V4(v4.ip))
-            } else {
-                None
+    /// Withdraw every printer's mDNS service and stop the mDNS daemon.
+    async fn shutdown(&self) {
+        for p in self.printers.read().await.iter() {
+            if let Ok(rx) = self.mdns.unregister(&p.mdns_fullname) {
+                drop(rx);
             }
-        })
-        .collect()
+        }
+
+        let _ = self.mdns.shutdown();
+    }
 }
 
 fn make_key(name: &str) -> String {
@@ -796,13 +1152,6 @@ fn make_key(name: &str) -> String {
         .collect::<String>()
         .trim_matches('-')
         .to_string()
-}
-
-#[allow(dead_code)]
-fn urf_string(caps: &PrinterCaps) -> String {
-    // CP1 = sRGB profile 1 (required by AirPrint spec; CP255 is not valid).
-    // We always advertise SRGB24 so iOS sends color jobs; ghostscript converts to mono.
-    format!("W8,SRGB24,CP1,RS{}", caps.vertical_dpi.max(caps.horizontal_dpi))
 }
 
 /// IPP endpoint key for a discovered printer: name slug + AppleTalk address,
@@ -815,195 +1164,8 @@ fn printer_key(kind: PrinterKind, name: &str, addr: ServiceAddress) -> String {
     match kind {
         PrinterKind::LaserWriter => format!("{key}-{a}"),
         PrinterKind::StyleWriter => format!("{key}-{a}-sw"),
-        PrinterKind::ImageWriter => format!("{key}-{a}-iw"),
+        PrinterKind::ImageWriter(_) => format!("{key}-{a}-iw"),
     }
-}
-
-async fn discover(
-    nbp: &NbpHandle,
-    ddp: &DdpHandle,
-    printers: &Arc<RwLock<Vec<Printer>>>,
-    mdns: &ServiceDaemon,
-    bridged_names: &crate::lw_bridge::BridgedNames,
-    active: &Arc<ActivePrinters>,
-) {
-    // (kind, NBP type pattern) for each supported printer family.
-    let lookups: [(PrinterKind, &str); _] = [
-        (PrinterKind::LaserWriter, "=:LaserWriter@*"),
-        (PrinterKind::StyleWriter, "=:ColorStyleWriter2400AT@*"),
-        (PrinterKind::StyleWriter, "=:StyleWriter1200AT@*"),
-        (PrinterKind::ImageWriter, "=:ImageWriter@*"),
-        (PrinterKind::ImageWriter, "=:LQ@*"),
-    ];
-
-    let entities: Vec<(PrinterKind, EntityName)> = lookups
-        .iter()
-        .filter_map(|(kind, pattern)| match (*pattern).try_into() {
-            Ok(e) => Some((*kind, e)),
-            Err(e) => { tracing::error!("IPP bridge: bad entity name '{pattern}': {e}"); None }
-        })
-        .collect();
-
-    let mut tuples: Vec<(PrinterKind, tailtalk_packets::nbp::NbpTuple)> = Vec::new();
-    // If the lookup errors, keep the existing registrations rather than
-    // pruning them on a transient failure.
-    let mut lookup_ok: Vec<PrinterKind> = Vec::new();
-    // Every name pattern goes out in one concurrent batch, sharing a single
-    // NBP reply-collection window.
-    let names: Vec<EntityName> = entities.iter().map(|(_, e)| e.clone()).collect();
-    match nbp.lookup_many(names).await {
-        Ok(results) => {
-            for ((kind, _), found) in entities.iter().zip(results) {
-                tracing::info!("IPP bridge: found {} {kind:?}(s)", found.len());
-                lookup_ok.push(*kind);
-                tuples.extend(found.into_iter().map(|t| (*kind, t)));
-            }
-        }
-        Err(e) => tracing::warn!("IPP bridge: NBP lookup failed: {e}"),
-    }
-
-    // Names lw_bridge registered are modern IPP devices already on mDNS;
-    // re-exporting them here would advertise a duplicate.
-    {
-        let bridged = bridged_names.lock().unwrap();
-        tuples.retain(|(_, t)| !bridged.contains(&(t.entity_name.object.to_utf8_string(), t.socket_number)));
-    }
-
-    let new_keys: HashSet<String> = tuples.iter()
-        .filter_map(|(kind, t)| {
-            let name = t.entity_name.object.to_utf8_string();
-            (!make_key(&name).is_empty())
-                .then(|| printer_key(*kind, &name, t.service_address()))
-        })
-        .collect();
-
-    // Prune vanished printers under a short-lived write lock, then release it:
-    // query_printer_caps can block for over a minute on a busy/unreachable
-    // printer, and every IPP handler takes printers.read() first.
-    let mut current_keys: HashSet<String> = {
-        let mut current = printers.write().await;
-        current.retain(|p| {
-            // A printer we are printing to may go quiet on NBP for the whole
-            // job, so keep it registered until the job has been done a while.
-            if new_keys.contains(&p.key) || !lookup_ok.contains(&p.kind) {
-                true
-            } else if active.protected(&p.key) {
-                tracing::debug!("IPP bridge: '{}' missed a lookup but has a job on it", p.name);
-                true
-            } else {
-                if let Ok(rx) = mdns.unregister(&p.mdns_fullname) { drop(rx); }
-                false
-            }
-        });
-        current.iter().map(|p| p.key.clone()).collect()
-    };
-
-    // Names that appear on more than one device this cycle. The mDNS instance
-    // name must be unique, so those get disambiguated by address below.
-    let mut name_counts: HashMap<String, usize> = HashMap::new();
-    for (_, t) in &tuples {
-        *name_counts
-            .entry(t.entity_name.object.to_utf8_string())
-            .or_default() += 1;
-    }
-
-    for (kind, tuple) in &tuples {
-        let kind = *kind;
-        let name = tuple.entity_name.object.to_utf8_string();
-        let addr = tuple.service_address();
-        let key = printer_key(kind, &name, addr);
-        if make_key(&name).is_empty() || current_keys.contains(&key) {
-            continue;
-        }
-
-        let caps = match kind {
-            PrinterKind::LaserWriter => query_printer_caps(ddp, addr.into()).await,
-            PrinterKind::StyleWriter => {
-                match query_stylewriter_caps(ddp, addr.into()).await {
-                    Ok(caps) => caps,
-                    // Someone is printing, or the printer is off or not
-                    // answering, so retry on the next discovery cycle. Each
-                    // StyleWriter series takes its own commands and page
-                    // geometry, so there are no caps to guess with.
-                    Err(e) if e.downcast_ref::<PrinterBusy>().is_some() => {
-                        tracing::info!("IPP bridge: StyleWriter '{name}' is busy, deferring registration");
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!("IPP bridge: StyleWriter caps query for '{name}' failed ({e}), deferring registration");
-                        continue;
-                    }
-                }
-            }
-            PrinterKind::ImageWriter => {
-                let model = ImageWriterModel::from_nbp_type(&tuple.entity_name.entity_type.to_utf8_string())
-                    .unwrap_or_default();
-                match PrinterCaps::query_imagewriter(ddp, addr.into(), model).await {
-                    Ok(Some(caps)) => caps,
-                    Ok(None) => {
-                        tracing::info!("IPP bridge: ImageWriter '{name}' is busy, deferring registration");
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!("IPP bridge: ImageWriter caps query for '{name}' failed ({e}), using defaults");
-                        PrinterCaps::from(model)
-                    }
-                }
-            }
-        };
-
-        // When two devices share a name, the mDNS instance name (which must be
-        // unique) gets an address tag so both show up; unique names stay clean.
-        let instance_name = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
-            format!("{name} ({}-{})", addr.network_number, addr.node_number)
-        } else {
-            name.clone()
-        };
-
-        let hostname = format!("tailtalk-{key}.local.");
-        let rp = format!("ipp/{key}");
-        let product = format!("({})", caps.model);
-
-        #[cfg(not(target_os = "windows"))]
-        let urf = urf_string(&caps);
-
-        let mut props: Vec<(&str, &str)> = vec![
-            ("rp", rp.as_str()),
-            ("ty", name.as_str()),
-            ("product", product.as_str()),
-            ("Color", if caps.color { "T" } else { "F" }),
-            ("qtotal", "1"),
-            ("txtvers", "1"),
-        ];
-        #[cfg(not(target_os = "windows"))]
-        {
-            props.push(("pdl", "image/urf,application/pdf,application/postscript"));
-            props.push(("URF", urf.as_str()));
-        }
-        #[cfg(target_os = "windows")]
-        props.push(("pdl", "application/pdf,application/postscript"));
-
-        let addrs = local_ipv4_addrs();
-        let service_info = match ServiceInfo::new("_universal._sub._ipp._tcp.local.", &instance_name, &hostname, addrs.as_slice(), 8631u16, &props[..]) {
-            Ok(si) => si,
-            Err(e) => { tracing::warn!("IPP bridge: ServiceInfo error for '{name}': {e}"); continue; }
-        };
-
-        let mdns_fullname = service_info.get_fullname().to_string();
-
-        if let Err(e) = mdns.register(service_info) {
-            tracing::warn!("IPP bridge: mDNS register failed for '{name}': {e}");
-            continue;
-        }
-
-        tracing::info!(
-            "IPP bridge: registered '{name}' → /ipp/{key} ({}x{}dpi, color={}, default={})",
-            caps.horizontal_dpi, caps.vertical_dpi, caps.color, caps.media_default,
-        );
-        current_keys.insert(key.clone());
-        printers.write().await.push(Printer { name, kind, addr, key, mdns_fullname, caps });
-    }
-
 }
 
 /// Fallback caps when an ImageWriter is discovered but its status query fails.
@@ -1022,145 +1184,8 @@ impl From<ImageWriterModel> for PrinterCaps {
             media_default: "na_letter_8.5x11in".to_string(),
             tray_sources: vec!["main".into()],
             sw_family: StyleWriterFamily::default(),
-            iw_family: model,
         }
     }
-}
-
-/// Query a StyleWriter's model and installed cartridge over a short-lived
-/// ADSP session (no page is fed). Propagates [`PrinterBusy`] so the caller
-/// can defer registration instead of guessing.
-async fn query_stylewriter_caps(ddp: &DdpHandle, addr: AdspAddress) -> anyhow::Result<PrinterCaps> {
-    let give_up = tokio::time::Instant::now() + SW_QUERY_TIMEOUT;
-    let mut session = StyleWriterSession::connect(ddp, addr, "TailTalk", Some(give_up)).await?;
-    let info = session.query_info().await;
-    let _ = session.abort().await;
-    let info = info?;
-    let sw_family = info
-        .family()
-        .ok_or_else(|| anyhow::anyhow!("the printer identifies as '{}', which is no StyleWriter", info.identity))?;
-
-    tracing::info!(
-        "IPP bridge: StyleWriter identity '{}' submodel {:?} cartridge={}",
-        info.identity,
-        info.submodel,
-        if info.color_cartridge { "color" } else { "black" },
-    );
-
-    Ok(PrinterCaps {
-        vertical_dpi: SW_DPI,
-        horizontal_dpi: SW_DPI,
-        color: info.color_capable(),
-        model: info.model_name().to_string(),
-        media_default: "na_letter_8.5x11in".to_string(),
-        tray_sources: vec!["main".into()],
-        sw_family,
-        iw_family: ImageWriterModel::default(),
-    })
-}
-
-/// Query printer capabilities via the PostScript Query Protocol.
-async fn query_printer_caps(ddp: &DdpHandle, addr: AtpAddress) -> PrinterCaps {
-    let job =
-        "%!PS-Adobe-3.0\n\
-         %%EndComments\n\
-         errordict /handleerror {} put\n\
-         /printval {\n\
-           dup type /arraytype eq {\n\
-             { dup type /stringtype eq { print } { 20 string cvs print } ifelse ( ) print } forall\n\
-             (\\n) print\n\
-           } { = } ifelse\n\
-         } def\n\
-         { statusdict /product get printval } stopped { (error) = } if\n\
-         { version printval } stopped { (error) = } if\n\
-         { statusdict /revision get printval } stopped { (error) = } if\n\
-         { statusdict /resolution get printval } stopped { currentpagedevice /HWResolution get 0 get printval } if\n\
-         { statusdict begin ramsize end printval } stopped { (error) = } if\n\
-         { statusdict begin pagecount end printval } stopped { (error) = } if\n\
-         { currentpagedevice /PageSize get printval } stopped { (error) = } if\n\
-         { statusdict /appletalktype get printval } stopped { (error) = } if\n\
-         { currentpagedevice /ColorDevice get = } stopped { false = } if\n\
-         { currentpagedevice /InputAttributes get length = } stopped { 1 = } if\n\
-         { currentpagedevice /ManualFeed known = } stopped { false = } if\n\
-         flush\n\
-         %%EOF\n";
-
-    let result: anyhow::Result<PrinterCaps> = async {
-        let (_, req, resp) = Atp::spawn(ddp, None).await;
-        let mut client = PapClient::new(req, resp);
-        client.connect(addr).await?;
-        client.print_stream(Cursor::new(job.as_bytes())).await?;
-        let response_bytes = tokio::time::timeout(
-            Duration::from_secs(15),
-            client.read_response(),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("PAP query timed out"))??;
-        client.close().await?;
-
-        let response = String::from_utf8_lossy(&response_bytes);
-        let mut lines = response.lines().filter(|l| !l.trim_start().starts_with("%%["));
-
-        // Line 0: product name
-        let raw_model = lines.next().unwrap_or("").trim().to_string();
-        let model = raw_model.trim_matches(|c| c == '(' || c == ')').to_string();
-
-        let _ = lines.next(); // Line 1: PS version
-        let _ = lines.next(); // Line 2: firmware revision
-
-        // Line 3: resolution (integer, or "w h" array)
-        let resolution_line = lines.next().unwrap_or("300").trim().to_string();
-        let dpi = resolution_line.split_whitespace()
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(300);
-
-        let _ = lines.next(); // Line 4: RAM
-        let _ = lines.next(); // Line 5: page count
-
-        // Line 6: page size in points
-        let page_size_line = lines.next().unwrap_or("").trim().to_string();
-        let media_default = parse_pts_to_media(&page_size_line)
-            .to_string();
-
-        let _ = lines.next(); // Line 7: AppleTalk type
-
-        // Line 8: ColorDevice
-        let color = lines.next().unwrap_or("false").trim() == "true";
-
-        // Line 9: InputAttributes length (cassette count)
-        let cassette_count = lines.next().unwrap_or("1").trim()
-            .parse::<u32>().unwrap_or(1);
-
-        // Line 10: ManualFeed supported
-        let has_manual = lines.next().unwrap_or("false").trim() == "true";
-
-        let mut tray_sources: Vec<String> = Vec::new();
-        if cassette_count >= 1 { tray_sources.push("main".into()); }
-        if cassette_count >= 2 { tray_sources.push("alternate".into()); }
-        if has_manual           { tray_sources.push("manual".into()); }
-        if tray_sources.is_empty() { tray_sources.push("main".into()); }
-
-        Ok(PrinterCaps {
-            vertical_dpi: dpi,
-            horizontal_dpi: dpi,
-            color,
-            model: if model.is_empty() || model == "error" {
-                "LaserWriter".to_string()
-            } else {
-                model
-            },
-            media_default,
-            tray_sources,
-            ..PrinterCaps::default()
-        })
-    }
-    .await;
-
-    result.unwrap_or_else(|e| {
-        tracing::warn!("IPP bridge: caps query failed ({e}), using defaults");
-        PrinterCaps::default()
-    })
 }
 
 /// Map a PostScript page-size string ("w h ") to the closest IPP PWG media name.
@@ -1436,9 +1461,9 @@ async fn handle_ipp(
                         job, ddp, addr, doc, fmt, family, options, username, job_lock, job_id, active_guard,
                     ));
                 }
-                PrinterKind::ImageWriter => {
+                PrinterKind::ImageWriter(model) => {
                     let iw_job =
-                        printer.imagewriter_job(job, ddp, doc, fmt, &parsed, job_lock, job_id, active_guard);
+                        printer.imagewriter_job(model, job, ddp, doc, fmt, &parsed, job_lock, job_id, active_guard);
                     tokio::spawn(iw_job.run());
                 }
             }
@@ -1601,7 +1626,7 @@ fn printer_attributes(printer: &Printer, req_id: i32) -> axum::response::Respons
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let urf_str = urf_string(caps);
+        let urf_str = caps.urf_string();
         let urf_caps: Vec<&str> = urf_str.split(',').collect();
         let vals: Vec<IppValue> = urf_caps.iter().copied()
             .filter_map(|k| k.try_into().ok())

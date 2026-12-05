@@ -2113,12 +2113,12 @@ async fn run_server(
     let bridged_names: lw_bridge::BridgedNames = Default::default();
 
     if ipp_bridge_enabled {
-        tokio::spawn(ipp_bridge::run(
-            stack.nbp.clone(),
-            stack.ddp.clone(),
-            stack.token(),
-            bridged_names.clone(),
-        ));
+        match ipp_bridge::BridgeState::new(stack.nbp.clone(), stack.ddp.clone(), bridged_names.clone()) {
+            Ok(bridge) => {
+                tokio::spawn(bridge.run(stack.token()));
+            }
+            Err(e) => tracing::error!("IPP bridge: {e:#}"),
+        }
     }
 
     if lw_bridge_enabled {

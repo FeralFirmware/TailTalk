@@ -340,10 +340,23 @@ impl ImageWriter {
     pub async fn identify(&mut self) -> Result<Option<IdentifiedModel>> {
         self.pap.write(tailtalk_core::imagewriter::SELF_ID, false).await?;
 
-        match tokio::time::timeout(SELF_ID_REPLY_TIMEOUT, self.pap.read_one()).await {
-            Ok(reply) => Ok(IdentifiedModel::try_from(reply?.0.as_slice()).ok()),
-            Err(_) => Ok(None),
+        let mut reply = Vec::new();
+
+        // Continually reads from the printer until we get a terminating "\r"
+        let outcome = tokio::time::timeout(SELF_ID_REPLY_TIMEOUT, async {
+            loop {
+                let (data, eof) = self.pap.read_one().await?;
+                reply.extend_from_slice(&data);
+                if eof || reply.ends_with(b"\r") {
+                    return anyhow::Ok(());
+                }
+            }
+        }).await;
+
+        if let Ok(result) = outcome {
+            result?;
         }
+        Ok(IdentifiedModel::try_from(reply.as_slice()).ok())
     }
 
     /// Attempts to connect to an ImageWriter and run the Self ID query against it. If the
