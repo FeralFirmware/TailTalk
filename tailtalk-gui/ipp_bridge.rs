@@ -603,11 +603,22 @@ impl PrinterCaps {
         result
     }
 
+    /// What raster DPI to use for URF clients. Whilst IPP allows non-square resolutions, URF
+    /// does not have an option to. This _should_ be fine but a combination of amusing bugs
+    /// happens on Linux when we advertise non-square resolutions causing garbage data to be
+    /// passed to ippeveps.
+    ///
+    /// To keep it simple we just take whatever is the bigger of the two. Really the only printer
+    /// that supported non-square we target is an ImageWriter.
+    fn raster_dpi(&self) -> u32 {
+        self.vertical_dpi.max(self.horizontal_dpi)
+    }
+
     #[allow(dead_code)]
     fn urf_string(&self) -> String {
         // CP1 = sRGB profile 1 (required by AirPrint spec; CP255 is not valid).
         // We always advertise SRGB24 so iOS sends color jobs; ghostscript converts to mono.
-        format!("W8,SRGB24,CP1,RS{}", self.vertical_dpi.max(self.horizontal_dpi))
+        format!("W8,SRGB24,CP1,RS{}", self.raster_dpi())
     }
 
     async fn query(ddp: &DdpHandle, kind: PrinterKind, addr: ServiceAddress) -> anyhow::Result<Self> {
@@ -1635,14 +1646,15 @@ fn printer_attributes(printer: &Printer, req_id: i32) -> axum::response::Respons
         add("urf-supported", IppValue::Array(vals));
     }
 
+    let dpi = caps.raster_dpi() as i32;
     add("printer-resolution-default", IppValue::Resolution {
-        cross_feed: caps.horizontal_dpi as i32,
-        feed: caps.vertical_dpi as i32,
+        cross_feed: dpi,
+        feed: dpi,
         units: 3, // dots per inch
     });
     add("printer-resolution-supported", IppValue::Resolution {
-        cross_feed: caps.horizontal_dpi as i32,
-        feed: caps.vertical_dpi as i32,
+        cross_feed: dpi,
+        feed: dpi,
         units: 3,
     });
 
