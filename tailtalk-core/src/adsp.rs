@@ -104,6 +104,23 @@ struct PendingWrite {
     eom: bool,
 }
 
+/// A data packet that has been sent to a client, but has not yet been ACK'd.
+/// This is kept as an explicit struct so we can retransmit it as needed.
+struct InFlight {
+    /// The sequence number of its first byte.
+    seq: u32,
+    data: Vec<u8>,
+    /// Whether or not this packet was marked as EOM.
+    eom: bool,
+}
+
+impl InFlight {
+    /// The sequence number that should come after this packet
+    fn end(&self) -> u32 {
+        self.seq.wrapping_add(self.data.len() as u32 + u32::from(self.eom))
+    }
+}
+
 /// An attention message awaiting its acknowledgement.
 struct AttnInFlight {
     /// The attention sequence this message was sent with.
@@ -129,9 +146,9 @@ struct Connection {
     oldest_unacked_seq: u32,
     recv_seq: u32,
     send_window: u16,
-    flight_buffer: Vec<u8>,
-    /// Marks EOM positions in the flight buffer + queue are implicit; EOM
-    /// packets are cut when a PendingWrite with eom completes.
+    /// Sent data packets from `oldest_unacked_seq` on, in sequence order.
+    in_flight: VecDeque<InFlight>,
+    /// Buffered requests waiting to be sent as packets
     pending_writes: VecDeque<PendingWrite>,
     last_tx: Micros,
     retries: u8,
@@ -249,7 +266,7 @@ impl AdspEndpoint {
     pub fn tx_backlog(&self, conn: u16) -> usize {
         self.conn_by_handle(conn)
             .map(|c| {
-                c.flight_buffer.len()
+                c.in_flight.iter().map(|p| p.data.len()).sum::<usize>()
                     + c.pending_writes
                         .iter()
                         .map(|w| w.data.len() - w.offset)
@@ -411,7 +428,7 @@ impl AdspEndpoint {
         let retrans = self
             .connections
             .values()
-            .filter(|c| !c.flight_buffer.is_empty())
+            .filter(|c| !c.in_flight.is_empty())
             .map(|c| c.last_tx + RETRANSMIT_TIMEOUT)
             .min();
         let opens = self
@@ -488,7 +505,7 @@ impl AdspEndpoint {
         let keys: Vec<u16> = self.connections.keys().copied().collect();
         for key in keys {
             let c = self.connections.get_mut(&key).unwrap();
-            if c.flight_buffer.is_empty() || now.saturating_sub(c.last_tx) < RETRANSMIT_TIMEOUT {
+            if c.in_flight.is_empty() || now.saturating_sub(c.last_tx) < RETRANSMIT_TIMEOUT {
                 continue;
             }
             // Saturating because `retries` is a `u8`: a give-up branch
@@ -822,13 +839,10 @@ impl AdspEndpoint {
             return;
         };
         c.send_window = packet.recv_window;
-        // Valid ack range is bounded by send_seq (which counts EOM's phantom
-        // byte), not the flight buffer length.
-        let max_valid = c.send_seq.wrapping_sub(c.oldest_unacked_seq) as usize;
-        let acked = packet.next_recv_seq.wrapping_sub(c.oldest_unacked_seq) as usize;
+        let max_valid = c.send_seq.wrapping_sub(c.oldest_unacked_seq);
+        let acked = packet.next_recv_seq.wrapping_sub(c.oldest_unacked_seq);
         if acked > 0 && acked <= max_valid {
-            let drain = acked.min(c.flight_buffer.len());
-            c.flight_buffer.drain(..drain);
+            c.release_acked(packet.next_recv_seq);
             c.oldest_unacked_seq = packet.next_recv_seq;
             c.retries = 0;
         }
@@ -875,24 +889,16 @@ impl AdspEndpoint {
             let remaining = front.data.len() - front.offset;
             if remaining == 0 && front.eom {
                 // Bare EOM: consumes a phantom sequence byte, no window need.
-                let pkt = AdspPacket {
-                    descriptor: AdspDescriptor::DataPacket,
-                    connection_id: c.our_conn_id,
-                    first_byte_seq: c.send_seq,
-                    next_recv_seq: c.recv_seq,
-                    recv_window: self.recv_window,
-                    flags: AdspPacket::FLAG_ACK | AdspPacket::FLAG_EOM,
-                };
-                let mut buf = [0u8; AdspPacket::HEADER_LEN];
-                pkt.to_bytes(&mut buf).expect("sized buffer");
-                let remote = c.remote;
-                c.send_seq = c.send_seq.wrapping_add(1);
+                let sent = InFlight { seq: c.send_seq, data: Vec::new(), eom: true };
+                let buf = c.data_packet(&sent, self.recv_window);
+                c.send_seq = sent.end();
+                c.in_flight.push_back(sent);
                 if let Some(now) = now {
                     c.last_tx = now;
                 }
                 c.pending_writes.pop_front();
                 c.writes_completed += 1;
-                self.outbox.push_back((remote, buf.to_vec()));
+                self.outbox.push_back((c.remote, buf));
                 continue;
             }
             if remaining == 0 {
@@ -905,31 +911,17 @@ impl AdspEndpoint {
             }
 
             let take = remaining.min(available).min(ADSP_MAX_DATA);
-            let is_last_chunk = take == remaining;
-            let eom_flag = if front.eom && is_last_chunk {
-                AdspPacket::FLAG_EOM
-            } else {
-                0
+            let sent = InFlight {
+                seq: c.send_seq,
+                data: front.data[front.offset..front.offset + take].to_vec(),
+                eom: front.eom && take == remaining,
             };
-            let chunk = front.data[front.offset..front.offset + take].to_vec();
             front.offset += take;
             let done = front.offset == front.data.len();
 
-            let pkt = AdspPacket {
-                descriptor: AdspDescriptor::DataPacket,
-                connection_id: c.our_conn_id,
-                first_byte_seq: c.send_seq,
-                next_recv_seq: c.recv_seq,
-                recv_window: self.recv_window,
-                flags: AdspPacket::FLAG_ACK | eom_flag,
-            };
-            let mut buf = vec![0u8; AdspPacket::HEADER_LEN + chunk.len()];
-            pkt.to_bytes(&mut buf).expect("sized buffer");
-            buf[AdspPacket::HEADER_LEN..].copy_from_slice(&chunk);
-
-            c.flight_buffer.extend_from_slice(&chunk);
-            let eom_seq_bump = if eom_flag != 0 { 1 } else { 0 };
-            c.send_seq = c.send_seq.wrapping_add(chunk.len() as u32 + eom_seq_bump);
+            let buf = c.data_packet(&sent, self.recv_window);
+            c.send_seq = sent.end();
+            c.in_flight.push_back(sent);
             if let Some(now) = now {
                 c.last_tx = now;
             }
@@ -937,34 +929,21 @@ impl AdspEndpoint {
                 c.pending_writes.pop_front();
                 c.writes_completed += 1;
             }
-            let remote = c.remote;
-            self.outbox.push_back((remote, buf));
+            self.outbox.push_back((c.remote, buf));
         }
     }
 
+    /// Retransmits all unacknowledged data packets (Unchanged from when they were
+    /// first sent).
     fn resend_unacked(&mut self, key: u16, now: Micros) {
         let Some(c) = self.connections.get_mut(&key) else {
             return;
         };
-        if c.flight_buffer.is_empty() {
+        if c.in_flight.is_empty() {
             return;
         }
-        let data = c.flight_buffer.clone();
-        let oldest = c.oldest_unacked_seq;
-        for (i, chunk) in data.chunks(ADSP_MAX_DATA).enumerate() {
-            let pkt = AdspPacket {
-                descriptor: AdspDescriptor::DataPacket,
-                connection_id: c.our_conn_id,
-                first_byte_seq: oldest.wrapping_add((i * ADSP_MAX_DATA) as u32),
-                next_recv_seq: c.recv_seq,
-                recv_window: self.recv_window,
-                flags: AdspPacket::FLAG_ACK,
-            };
-            let mut buf = vec![0u8; AdspPacket::HEADER_LEN + chunk.len()];
-            pkt.to_bytes(&mut buf).expect("sized buffer");
-            buf[AdspPacket::HEADER_LEN..].copy_from_slice(chunk);
-            let remote = c.remote;
-            self.outbox.push_back((remote, buf));
+        for sent in &c.in_flight {
+            self.outbox.push_back((c.remote, c.data_packet(sent, self.recv_window)));
         }
         c.last_tx = now;
     }
@@ -1005,7 +984,7 @@ impl Connection {
             oldest_unacked_seq: 0,
             recv_seq: 0,
             send_window: peer_window,
-            flight_buffer: Vec::new(),
+            in_flight: VecDeque::new(),
             pending_writes: VecDeque::new(),
             last_tx: now,
             retries: 0,
@@ -1016,6 +995,44 @@ impl Connection {
             timer_expiries: 0,
             writes_submitted: 0,
             writes_completed: 0,
+        }
+    }
+
+    /// Frame a data packet, asking the far end for an ack.
+    fn data_packet(&self, sent: &InFlight, recv_window: u16) -> Vec<u8> {
+        let pkt = AdspPacket {
+            descriptor: AdspDescriptor::DataPacket,
+            connection_id: self.our_conn_id,
+            first_byte_seq: sent.seq,
+            next_recv_seq: self.recv_seq,
+            recv_window,
+            flags: AdspPacket::FLAG_ACK | if sent.eom { AdspPacket::FLAG_EOM } else { 0 },
+        };
+        let mut buf = vec![0u8; AdspPacket::HEADER_LEN + sent.data.len()];
+        pkt.to_bytes(&mut buf).expect("sized buffer");
+        buf[AdspPacket::HEADER_LEN..].copy_from_slice(&sent.data);
+        buf
+    }
+
+    /// Remove every packet the far end has acked. If `ack` falls partway
+    /// through a packet, keep only that packet's unacked bytes.
+    ///
+    /// Must be called before `oldest_unacked_seq` is updated.
+    fn release_acked(&mut self, ack: u32) {
+        let base = self.oldest_unacked_seq;
+        let acked = ack.wrapping_sub(base);
+        while let Some(front) = self.in_flight.front_mut() {
+            if front.end().wrapping_sub(base) <= acked {
+                self.in_flight.pop_front();
+                continue;
+            }
+            let start = front.seq.wrapping_sub(base);
+            if start < acked {
+                let trim = ((acked - start) as usize).min(front.data.len());
+                front.data.drain(..trim);
+                front.seq = front.seq.wrapping_add(trim as u32);
+            }
+            break;
         }
     }
 }
@@ -1320,6 +1337,62 @@ mod tests {
             Some(AdspEvent::Data { data, .. }) if data == b"lost"
         ));
         assert_eq!(client.tx_backlog(client_conn), 0, "ack drained flight buffer");
+    }
+
+    /// Two messages are sent. The first is acked and the second is lost. The
+    /// retransmitted packet must be identical to the lost one.
+    #[test]
+    fn data_after_an_acked_eom_is_resent_as_first_sent() {
+        let (mut client, ca, mut server, sa, client_conn, _server_conn) = connect_pair();
+
+        client.send(client_conn, b"abc", true).unwrap();
+        client.send(client_conn, b"defgh", true).unwrap();
+        let (_, first) = client.poll_transmit().unwrap();
+        let (_, lost) = client.poll_transmit().unwrap();
+        server.handle_datagram(ca, &first, 100);
+        shuttle(&mut client, ca, &mut server, sa, 100);
+        assert!(matches!(
+            server.poll_event(),
+            Some(AdspEvent::Data { data, eom: true, .. }) if data == b"abc"
+        ));
+
+        let deadline = client.next_deadline().expect("retransmit scheduled");
+        client.poll(deadline);
+        let (_, resent) = client.poll_transmit().expect("retransmitted");
+        assert_eq!(resent, lost);
+        server.handle_datagram(ca, &resent, deadline);
+        assert!(matches!(
+            server.poll_event(),
+            Some(AdspEvent::Data { data, eom: true, .. }) if data == b"defgh"
+        ));
+        shuttle(&mut client, ca, &mut server, sa, deadline);
+        assert_eq!(client.tx_backlog(client_conn), 0);
+    }
+
+    /// An EOM sent in a packet with no data must still be retransmitted if
+    /// it is lost.
+    #[test]
+    fn a_lost_bare_eom_is_resent() {
+        let (mut client, ca, mut server, sa, client_conn, _server_conn) = connect_pair();
+
+        client.send(client_conn, b"abc", false).unwrap();
+        client.send(client_conn, b"", true).unwrap();
+        let (_, data) = client.poll_transmit().unwrap();
+        let _lost = client.poll_transmit().unwrap();
+        server.handle_datagram(ca, &data, 100);
+        shuttle(&mut client, ca, &mut server, sa, 100);
+        assert!(matches!(
+            server.poll_event(),
+            Some(AdspEvent::Data { data, eom: false, .. }) if data == b"abc"
+        ));
+
+        let deadline = client.next_deadline().expect("retransmit scheduled");
+        client.poll(deadline);
+        shuttle(&mut client, ca, &mut server, sa, deadline);
+        assert!(matches!(
+            server.poll_event(),
+            Some(AdspEvent::Data { data, eom: true, .. }) if data.is_empty()
+        ));
     }
 
     #[test]
