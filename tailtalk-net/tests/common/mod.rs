@@ -234,7 +234,7 @@ impl Link for BridgeLink {
         );
     }
 
-    fn node_acquired(&mut self, _node: u8) {
+    async fn node_acquired(&mut self, _node: u8) {
         self.acquired = true;
     }
 }

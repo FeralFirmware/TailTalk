@@ -407,7 +407,7 @@ impl<P: Platform, L: Link> Runner<'_, P, L> {
             while let Some(action) = net.with(|inner| inner.next_action(P::now())) {
                 match action {
                     Action::Transmit(frame) => self.link.transmit(&frame).await,
-                    Action::NodeAcquired(node) => self.link.node_acquired(node),
+                    Action::NodeAcquired(node) => self.link.node_acquired(node).await,
                 }
             }
 

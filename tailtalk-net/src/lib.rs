@@ -104,5 +104,5 @@ pub trait Link {
     /// in hardware programs its address filter here, and only here: armed
     /// any earlier it would answer our own probes and every candidate would
     /// look taken.
-    fn node_acquired(&mut self, _node: u8) {}
+    async fn node_acquired(&mut self, _node: u8) {}
 }

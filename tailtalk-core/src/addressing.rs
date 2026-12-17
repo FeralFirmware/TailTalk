@@ -62,10 +62,15 @@ impl Acquisition {
     pub const DEFAULT_PROBES: u8 = 8;
     pub const DEFAULT_INTERVAL_US: Micros = 200;
 
-    pub fn new(class: NodeClass, seed: u32, now: Micros) -> Self {
+    pub fn new(class: NodeClass, seed: u32, hint: Option<u8>, now: Micros) -> Self {
         let mut rng = Rand::new(seed);
         let (lo, hi) = class.range();
-        let candidate = rng.in_range(lo, hi);
+
+        // Check that the provided hint is within our class range, and if so use it. Otherwise
+        // use a new random value within the range. Same procedure as a Mac does.
+        let candidate = hint.filter(|n| (lo..=hi).contains(n))
+            .unwrap_or_else(|| rng.in_range(lo, hi));
+
         Self {
             rng,
             class,
@@ -138,7 +143,7 @@ mod tests {
     #[test]
     fn claims_after_unanswered_probes() {
         let mut now = 0;
-        let mut acq = Acquisition::new(NodeClass::Server, 42, now);
+        let mut acq = Acquisition::new(NodeClass::Server, 42, None, now);
         let candidate = acq.candidate();
         assert!((128..=254).contains(&candidate));
 
@@ -162,7 +167,7 @@ mod tests {
     #[test]
     fn ack_forces_a_new_candidate() {
         let mut now = 0;
-        let mut acq = Acquisition::new(NodeClass::Server, 7, now);
+        let mut acq = Acquisition::new(NodeClass::Server, 7, None, now);
         let first = acq.candidate();
 
         // First probe goes out, then the address's owner answers.
@@ -188,7 +193,7 @@ mod tests {
 
     #[test]
     fn user_class_picks_low_range() {
-        let acq = Acquisition::new(NodeClass::User, 99, 0);
+        let acq = Acquisition::new(NodeClass::User, 99, None, 0);
         assert!((1..=127).contains(&acq.candidate()));
     }
 }

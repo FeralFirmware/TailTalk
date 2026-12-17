@@ -7,7 +7,7 @@
 //! the control task (control.rs) looks after configuration clients. All
 //! the protocol work lives in `tailtalk-net` and `tailtalk-core`, so what is
 //! left here is the hardware: the link, the clock, the port, and where a
-//! rename is saved.
+//! rename or acquired node address is saved to our config.
 //!
 //! Core 1 answers ENQs for our node, but only once the probe has settled.
 //! Before that it would ACK our own probes and every node would look taken.
@@ -105,10 +105,13 @@ impl Link for InkLink {
         crate::wire::submit_tx(self.shared, &out[..n + 2]).await;
     }
 
-    fn node_acquired(&mut self, node: u8) {
+    async fn node_acquired(&mut self, node: u8) {
         tt_log!("STACK: node {} acquired", node);
         crate::wire::set_node(self.shared, node);
         led::set_have_address(true);
+        if let Err(e) = Config::update_active(self.shared, |cfg| cfg.set_node(node)).await {
+            tt_log!("STACK: node not saved: {}", e);
+        }
     }
 }
 
@@ -137,13 +140,14 @@ fn rosc_seed() -> u32 {
 
 /// Bring the node up and start serving `role` as `name`. `baud` is what the
 /// printer port was set to at boot.
-pub fn start(spawner: &Spawner, shared: &'static SharedState, role: Role, name: heapless::String<31>, nbp_type: &'static str, baud: u32) {
+pub fn start(spawner: &Spawner, shared: &'static SharedState, role: Role, name: heapless::String<31>, nbp_type: &'static str, node: Option<u8>, baud: u32) {
     let state = STATE.init(NetState::new(StackConfig {
         node_class: NodeClass::Server,
         seed: rosc_seed(),
         // Core 1's auto-reply engine ACKs ENQs once our node is in the
         // bitmap; no software ACK needed.
         auto_ack_enq: false,
+        node_hint: node,
     }));
     let (net, runner) = tailtalk_net::new(state, InkLink { shared });
     let _ = NET.init(net);
