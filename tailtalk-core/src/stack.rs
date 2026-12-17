@@ -33,6 +33,9 @@ pub struct StackConfig {
     /// engine's auto-reply node bitmap already does this (InkTalk core 1);
     /// on when the link is a dumb pipe (host tests, plain TashTalk).
     pub auto_ack_enq: bool,
+    /// Suggested address to try first when probing the network. This is
+    /// typically the last used address, just like a Mac would do.
+    pub node_hint: Option<u8>,
 }
 
 impl Default for StackConfig {
@@ -41,6 +44,7 @@ impl Default for StackConfig {
             node_class: NodeClass::Server,
             seed: 1,
             auto_ack_enq: false,
+            node_hint: None,
         }
     }
 }
@@ -88,7 +92,7 @@ impl Stack {
     pub fn new(cfg: StackConfig, now: Micros) -> Self {
         Self {
             auto_ack_enq: cfg.auto_ack_enq,
-            acquire: Some(Acquisition::new(cfg.node_class, cfg.seed, now)),
+            acquire: Some(Acquisition::new(cfg.node_class, cfg.seed, cfg.node_hint, now)),
             node: None,
             network: 0,
             router: None,

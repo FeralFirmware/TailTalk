@@ -82,6 +82,8 @@ pub struct Config {
     pub baud: u32,
     /// The NBP type the printer last identified as, registered at boot.
     pub nbp_type: &'static str,
+    /// What node address we last used
+    pub node: Option<u8>
 }
 
 impl Default for Config {
@@ -94,6 +96,7 @@ impl Default for Config {
             baud: 57_600,
             // The default NBP type for if we have no saved config
             nbp_type: stylewriter::NBP_TYPE,
+            node: None,
         }
     }
 }
@@ -121,6 +124,13 @@ impl Config {
         changed
     }
 
+    /// Sets the node address to provide as a hint to the stack at next boot up
+    pub fn set_node(&mut self, node: u8) -> bool {
+        let changed = self.node != Some(node);
+        self.node = Some(node);
+        changed
+    }
+
     fn to_block(&self) -> [u8; BLOCK_LEN] {
         let mut b = [0xFFu8; BLOCK_LEN];
         b[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -130,6 +140,7 @@ impl Config {
         b[7..7 + self.name.len()].copy_from_slice(self.name.as_bytes());
         b[40..44].copy_from_slice(&self.baud.to_le_bytes());
         b[44] = Self::NBP_TYPES.iter().position(|&t| t == self.nbp_type).map_or(0xFF, |i| i as u8);
+        b[45] = self.node.unwrap_or(0xFF);
         b
     }
 
@@ -153,7 +164,9 @@ impl Config {
             .copied()
             .unwrap_or(role.nbp_types()[0]);
 
-        Some(Self { role, name, baud, nbp_type })
+        let node = Some(b[45]).filter(|&n| n != 0xFF);
+
+        Some(Self { role, name, baud, nbp_type, node })
     }
 
     /// Apply `change` to the active config, then save it to flash if the config changes

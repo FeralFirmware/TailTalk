@@ -321,13 +321,14 @@ fn main() -> ! {
     let name = cfg.name.clone();
     let nbp_type = cfg.boot_nbp_type();
     let baud = cfg.baud;
+    let node = cfg.node;
     let executor0 = EXECUTOR0.init(Executor::new());
     executor0.run(|spawner| {
         spawner.spawn(defmt::unwrap!(init_config_task(flash, cfg)));
         spawner.spawn(defmt::unwrap!(usb_run_task(usb_run)));
         spawner.spawn(defmt::unwrap!(debug::run(debug_cdc, &SHARED)));
         spawner.spawn(defmt::unwrap!(rx_dispatch_task(&SHARED)));
-        stack_task::start(&spawner, &SHARED, role, name, nbp_type, baud);
+        stack_task::start(&spawner, &SHARED, role, name, nbp_type, node, baud);
         spawner.spawn(defmt::unwrap!(printer::tx_run(uart_tx, fast_tx, baud)));
         spawner.spawn(defmt::unwrap!(printer::rx_run(uart_rx, fast_rx)));
         spawner.spawn(defmt::unwrap!(printer::handshake_run()));
