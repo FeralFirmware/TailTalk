@@ -97,6 +97,50 @@ impl ImageWriterModel {
     pub const fn status_reports_options(self) -> bool {
         matches!(self, Self::II)
     }
+
+    /// Build the option card's rename command in the form Apple's Namer sends:
+    /// `ESC b`, all 3 parts of the NBP string, then CR.
+    ///
+    /// The card takes the type from the command as well as the name. Sent only
+    /// a name, it registers whatever bytes follow in its buffer as the type.
+    ///
+    /// Names are capped at [`MAX_NAME_LEN`] and may not contain the NBP delimiters
+    /// `:`, `@` or `*`. Characters MacRoman cannot represent are rejected rather
+    /// than substituted. Whilst it would work just fine for us and the card, it would
+    /// make Macs rather sad.
+    pub fn rename_command(self, name: &str) -> Result<Vec<u8>> {
+        if name.is_empty() {
+            return Err(anyhow!("printer name cannot be empty"));
+        }
+        if name.contains([':', '@', '*']) {
+            return Err(anyhow!("printer name cannot contain ':', '@', or '*'"));
+        }
+
+        let (bytes, _, unmappable) = MACINTOSH.encode(name);
+        if unmappable {
+            return Err(anyhow!(
+                "printer name contains characters MacRoman cannot represent"
+            ));
+        }
+        if bytes.len() > MAX_NAME_LEN {
+            return Err(anyhow!(
+                "printer name is {} bytes, the maximum is {MAX_NAME_LEN}",
+                bytes.len()
+            ));
+        }
+
+        let nbp_type = self.nbp_type().as_bytes();
+        let mut cmd = Vec::with_capacity(
+            RENAME_COMMAND.len() + 1 + bytes.len() + 1 + nbp_type.len() + RENAME_TAIL.len(),
+        );
+        cmd.extend_from_slice(&RENAME_COMMAND);
+        cmd.push(bytes.len() as u8);
+        cmd.extend_from_slice(&bytes);
+        cmd.push(nbp_type.len() as u8);
+        cmd.extend_from_slice(nbp_type);
+        cmd.extend_from_slice(&RENAME_TAIL);
+        Ok(cmd)
+    }
 }
 
 /// The NBP type the LocalTalk Option Card registers itself under - "ImageWriter" for
@@ -106,8 +150,12 @@ pub const NBP_TYPES: [&str; 2] = [
     ImageWriterModel::LQ.nbp_type(),
 ];
 
-/// `ESC b`, the option card's rename command. See [`rename_command`].
+/// `ESC b`, the option card's rename command. See
+/// [`ImageWriterModel::rename_command`].
 const RENAME_COMMAND: [u8; 2] = [0x1B, 0x62];
+
+/// Trailing part of a rename command (zone `*` as a Pascal string, then CR.)
+const RENAME_TAIL: [u8; 3] = [0x01, b'*', b'\r'];
 
 /// Longest name the card is given. An NBP object name is at most 32 bytes, and
 /// the StyleWriter's rename caps at 31, so this matches that until hardware
@@ -338,18 +386,19 @@ impl ImageWriter {
     /// as job data. `Ok(None)` when nothing recognisable comes back (An OG ImageWriter will do this
     /// when backed by InkTalk).
     pub async fn identify(&mut self) -> Result<Option<IdentifiedModel>> {
-        self.pap.write(tailtalk_core::imagewriter::SELF_ID, false).await?;
-
         let mut reply = Vec::new();
 
-        // Continually reads from the printer until we get a terminating "\r"
+        // Continually reads from the printer until we get a terminating "\r".
+        // The card passes the printer's reply only to a read already waiting
+        // for it, so the first read goes out before the query.
         let outcome = tokio::time::timeout(SELF_ID_REPLY_TIMEOUT, async {
+            let (mut data, mut eof) = self.pap.query(tailtalk_core::imagewriter::SELF_ID).await?;
             loop {
-                let (data, eof) = self.pap.read_one().await?;
                 reply.extend_from_slice(&data);
                 if eof || reply.ends_with(b"\r") {
                     return anyhow::Ok(());
                 }
+                (data, eof) = self.pap.read_one().await?;
             }
         }).await;
 
@@ -443,9 +492,11 @@ impl ImageWriter {
     /// cycle, and the card re-registers itself, so a lookup shortly afterwards
     /// should find the printer under the new name.
     ///
-    /// See [`rename_command`] for the wire format and the caveats on it.
-    pub async fn set_name(&mut self, name: &str) -> Result<()> {
-        self.print_bytes(&rename_command(name)?).await
+    /// The card registers `model`'s NBP type along with the name, so pass the
+    /// model it registered as before. See [`ImageWriterModel::rename_command`]
+    /// for the wire format and the caveats on it.
+    pub async fn set_name(&mut self, name: &str, model: ImageWriterModel) -> Result<()> {
+        self.print_bytes(&model.rename_command(name)?).await
     }
 
     /// The address this connection was opened to.
@@ -457,47 +508,6 @@ impl ImageWriter {
     pub async fn close(mut self) -> Result<()> {
         self.pap.close().await
     }
-}
-
-/// Build the option card's rename command: `ESC b` followed by the new name as
-/// a MacRoman Pascal string (one length byte, then the bytes).
-///
-/// `ESC b` is unassigned in the ImageWriter II's own command set (it appears
-/// nowhere in the Technical Reference Manual's command summary), which is what
-/// leaves it free for the card to claim. The card intercepts it rather than
-/// passing it through to the printer, so the command is sent the same way a
-/// job is, as PAP data.
-///
-/// Names are capped at [`MAX_NAME_LEN`] and may not contain the NBP delimiters
-/// `:`, `@` or `*`. Characters MacRoman cannot represent are rejected rather
-/// than substituted, since a mangled name is one the Chooser will show and we
-/// would then have to look up.
-pub fn rename_command(name: &str) -> Result<Vec<u8>> {
-    if name.is_empty() {
-        return Err(anyhow!("printer name cannot be empty"));
-    }
-    if name.contains([':', '@', '*']) {
-        return Err(anyhow!("printer name cannot contain ':', '@', or '*'"));
-    }
-
-    let (bytes, _, unmappable) = MACINTOSH.encode(name);
-    if unmappable {
-        return Err(anyhow!(
-            "printer name contains characters MacRoman cannot represent"
-        ));
-    }
-    if bytes.len() > MAX_NAME_LEN {
-        return Err(anyhow!(
-            "printer name is {} bytes, the maximum is {MAX_NAME_LEN}",
-            bytes.len()
-        ));
-    }
-
-    let mut cmd = Vec::with_capacity(3 + bytes.len());
-    cmd.extend_from_slice(&RENAME_COMMAND);
-    cmd.push(bytes.len() as u8);
-    cmd.extend_from_slice(&bytes);
-    Ok(cmd)
 }
 
 /// Reads an ImageWriter's status independently of the [`ImageWriter`] session
@@ -613,33 +623,38 @@ mod tests {
     }
 
     #[test]
-    fn rename_command_is_esc_b_then_a_pascal_string() {
+    fn rename_command_is_esc_b_then_the_whole_entity() {
         assert_eq!(
-            rename_command("Lobby").unwrap(),
-            b"\x1Bb\x05Lobby",
-            "ESC b, one length byte, then the name"
+            ImageWriterModel::II.rename_command("Lobby").unwrap(),
+            b"\x1Bb\x05Lobby\x0BImageWriter\x01*\r",
+            "ESC b, name, type and zone as Pascal strings, then CR"
+        );
+        assert_eq!(
+            ImageWriterModel::LQ.rename_command("Lobby").unwrap(),
+            b"\x1Bb\x05Lobby\x02LQ\x01*\r",
         );
         // The length byte counts encoded bytes, and MacRoman is single byte, so
         // an accented name stays one byte per character rather than UTF-8's two.
-        let cmd = rename_command("Café").unwrap();
+        let cmd = ImageWriterModel::II.rename_command("Café").unwrap();
         assert_eq!(cmd[..3], [0x1B, 0x62, 4]);
-        assert_eq!(cmd.len(), 7);
+        assert_eq!(cmd[7..], *b"\x0BImageWriter\x01*\r");
     }
 
     /// A name the Chooser will display and NBP has to carry, so reject anything
     /// that would arrive mangled rather than silently substituting.
     #[test]
     fn rename_command_rejects_unusable_names() {
-        assert!(rename_command("").is_err());
+        let rename = |name: &str| ImageWriterModel::II.rename_command(name);
+        assert!(rename("").is_err());
         // NBP entity-name delimiters.
-        assert!(rename_command("Front:Desk").is_err());
-        assert!(rename_command("Front@Desk").is_err());
-        assert!(rename_command("Front*Desk").is_err());
+        assert!(rename("Front:Desk").is_err());
+        assert!(rename("Front@Desk").is_err());
+        assert!(rename("Front*Desk").is_err());
         // Not representable in MacRoman.
-        assert!(rename_command("Printer \u{4E2D}").is_err());
+        assert!(rename("Printer \u{4E2D}").is_err());
         // One over the cap, counted in encoded bytes.
-        assert!(rename_command(&"a".repeat(MAX_NAME_LEN)).is_ok());
-        assert!(rename_command(&"a".repeat(MAX_NAME_LEN + 1)).is_err());
+        assert!(rename(&"a".repeat(MAX_NAME_LEN)).is_ok());
+        assert!(rename(&"a".repeat(MAX_NAME_LEN + 1)).is_err());
     }
 
     /// Pins each bit position we decode.
