@@ -144,6 +144,31 @@ async fn imagewriter_streams_a_job_verbatim_and_reads_the_ribbon() {
 }
 
 #[tokio::test]
+async fn imagewriter_self_id_reaches_the_desktop() {
+    LocalSet::new()
+        .run_until(async {
+            let (desk, link) = desktop();
+            let net = start(0xBEEF, link);
+            let addr = settle(net, &desk).await;
+
+            let printer = Printer::imagewriter(net, "Inky", imagewriter::NBP_TYPE).unwrap();
+            let listener = atp_addr(addr, printer.socket());
+            let ident = Arc::new(Mutex::new(&b"IW10CF\r"[..]));
+            let (tx, rx) = port(ImageWriterModel { ident });
+            let _events = serve(printer, tx, rx);
+            tokio::time::sleep(IDENT_SETTLE).await;
+
+            let found = ImageWriter::self_id(&desk.ddp, listener)
+                .await
+                .unwrap()
+                .expect("the printer's reply comes back over PAP");
+            assert!(found.colour_ribbon());
+            assert!(found.sheet_feeder().is_some());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn imagewriter_rename_reregisters_and_reports() {
     LocalSet::new()
         .run_until(async {
@@ -158,7 +183,9 @@ async fn imagewriter_rename_reregisters_and_reports() {
             let mut events = serve(printer, tx, rx);
 
             let mut iw = ImageWriter::connect(&desk.ddp, listener).await.unwrap();
-            iw.set_name("Renamed").await.unwrap();
+            iw.set_name("Renamed", tailtalk::imagewriter::ImageWriterModel::II)
+                .await
+                .unwrap();
             iw.close().await.unwrap();
 
             let mut seen = Vec::new();

@@ -33,6 +33,9 @@ and sharing modern printers to classic Macs. The latest release can be found her
 
 [https://github.com/FeralFirmware/TailTalk/releases/latest](https://github.com/FeralFirmware/TailTalk/releases/latest)
 
+### macOS Users
+The Universal release of TailTalk requires macOS 11 (Big Sur) and later. For 10.12 through 10.15, use the x86_64 version.
+
 ## Features
 
 Packet parsers and fully async APIs for almost all the major AppleTalk protocols.

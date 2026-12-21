@@ -422,25 +422,57 @@ impl PapClient {
     /// Issues one SendData request to the printer and returns its data response (if any) and whether or
     /// not it set the EOF flag in its response to us.
     pub async fn read_one(&mut self) -> Result<(Vec<u8>, bool)> {
+        let reply = Self::request_data(
+            &self.atp_requestor,
+            self.server_addr,
+            self.connection_id,
+            self.read_seq,
+        )
+        .await?;
+        self.read_seq = next_pap_seq(self.read_seq);
+        Ok(reply)
+    }
+
+    /// Writes `query` without EOF and returns the first reply. The read goes
+    /// out before the query, so the printer already holds it when the answer
+    /// is ready, as Apple's PAP library does.
+    ///
+    /// Note that this is _required_ for working with an ImageWriter II - it
+    /// will not respond unless it is done in this order.
+    pub async fn query(&mut self, query: &[u8]) -> Result<(Vec<u8>, bool)> {
+        let requestor = self.atp_requestor.clone();
+        let read = Self::request_data(
+            &requestor,
+            self.server_addr,
+            self.connection_id,
+            self.read_seq,
+        );
+        let (reply, ()) = tokio::try_join!(read, self.write(query, false))?;
+        self.read_seq = next_pap_seq(self.read_seq);
+        Ok(reply)
+    }
+
+    /// One SendData to `server` and its Data reply.
+    async fn request_data(
+        requestor: &AtpRequestor,
+        server: AtpAddress,
+        connection_id: u8,
+        seq: u16,
+    ) -> Result<(Vec<u8>, bool)> {
         let pkt = PapPacket {
-            connection_id: self.connection_id,
+            connection_id,
             function: PapFunction::SendData,
-            sequence_num: self.read_seq,
+            sequence_num: seq,
             eof: false,
             data: &[],
         };
         let (ub, d) = pkt.to_atp_parts();
-        let (resp_data, resp_ub) = self.atp_requestor
-            .send_request(self.server_addr, ub, d.to_vec())
-            .await?;
+        let (resp_data, resp_ub) = requestor.send_request(server, ub, d.to_vec()).await?;
         let data_pkt = PapPacket::parse_from_atp(resp_ub, &resp_data)?;
 
         if data_pkt.function != PapFunction::Data {
             return Err(anyhow!("Expected PAP Data response, got {:?}", data_pkt.function));
         }
-
-        self.read_seq = next_pap_seq(self.read_seq);
-
         Ok((data_pkt.data.to_owned(), data_pkt.eof))
     }
 

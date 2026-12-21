@@ -972,12 +972,13 @@ async fn clean_stylewriter(ddp: &DdpHandle, addr: AdspAddress, super_clean: bool
 async fn rename_imagewriter(
     ddp: &DdpHandle,
     addr: AtpAddress,
+    model: ImageWriterModel,
     new_name: &str,
 ) -> anyhow::Result<String> {
     validate_name(new_name, DeviceKind::ImageWriter.max_name_len())?;
 
     let mut printer = ImageWriter::connect(ddp, addr).await?;
-    let result = printer.set_name(new_name).await;
+    let result = printer.set_name(new_name, model).await;
     // Close either way: leaving the connection open holds the printer busy.
     let closed = printer.close().await;
     result.and(closed)?;
@@ -1609,7 +1610,7 @@ pub fn open(
                 }
                 DeviceKind::ImageWriter => {
                     rt.spawn(async move {
-                        let result = rename_imagewriter(&ddp, device.atp_addr(), &name).await;
+                        let result = rename_imagewriter(&ddp, device.atp_addr(), device.imagewriter_model(), &name).await;
                         finish_save(weak, cache, index, result, false);
                     });
                 }
