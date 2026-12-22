@@ -11,8 +11,8 @@
 //!
 //! Changes are applied and saved as soon as they arrive. A new name gets
 //! registered from here using the printer's [`PrinterName`] handle, without
-//! needing the printer task at all. A new role or baud rate needs a restart,
-//! which we do by ourselves after sending the reply.
+//! needing the printer task at all. A new role needs a restart, which we do
+//! by ourselves after sending the reply.
 //!
 //! The control name always follows the printer's name. Renames made here
 //! update both at once, and if a printing client renames the printer (like
@@ -55,11 +55,11 @@ const BUILD_ID: &str = env!("BUILD_ID");
 // The wire's role numbers are the config's.
 const _: () = assert!(Role::StyleWriter as u16 == inkproto::role::STYLEWRITER);
 const _: () = assert!(Role::ImageWriter as u16 == inkproto::role::IMAGEWRITER);
+const _: () = assert!(Role::ImageWriterLQ as u16 == inkproto::role::IMAGEWRITER_LQ);
 
 /// What was loaded at boot, to tell whether a change needs a restart.
 pub struct Running {
     pub role: Role,
-    pub baud: u32,
 }
 
 /// Request and reply buffers. These are static so the task doesn't carry
@@ -198,7 +198,7 @@ async fn info(w: &mut FrameWriter<'_>, ctx: &Ctx) -> Result<(), Overflow> {
     if let Some(cfg) = cfg {
         w.pstr(tag::NAME, cfg.name.as_bytes())?;
         w.u16(tag::ROLE, cfg.role as u16)?;
-        w.u32(tag::BAUD, cfg.baud)?;
+        w.u32(tag::BAUD, cfg.role.baud())?;
         let pending = needs_restart(&cfg, &ctx.running) || cfg.name.as_str() != live;
         w.boolean(tag::REBOOT_NEEDED, pending)?;
     }
@@ -244,13 +244,6 @@ async fn set_config(w: &mut FrameWriter<'_>, items: Items<'_>, ctx: &mut Ctx, re
                 }
                 None => false,
             },
-            tag::BAUD => match item.u32().filter(|b| config::BAUD_RANGE.contains(b)) {
-                Some(baud) => {
-                    cfg.baud = baud;
-                    true
-                }
-                None => false,
-            },
             other => return refuse(w, err::UNKNOWN_TAG, other),
         };
         if !usable {
@@ -281,10 +274,9 @@ async fn set_config(w: &mut FrameWriter<'_>, items: Items<'_>, ctx: &mut Ctx, re
         return Ok(err::FLASH);
     }
     tt_log!(
-        "CONTROL: config saved, role={} name={} baud={}",
+        "CONTROL: config saved, role={} name={}",
         cfg.role.name(),
-        cfg.name.as_str(),
-        cfg.baud
+        cfg.name.as_str()
     );
     *reboot = restart;
     w.boolean(tag::REBOOTING, restart)?;
@@ -309,7 +301,7 @@ async fn reboot_after_flush(stream: &AdspStream<'static, InkTalk>) -> ! {
 /// Whether `cfg` changes anything from what was loaded at boot that needs a
 /// restart to take effect.
 fn needs_restart(cfg: &Config, running: &Running) -> bool {
-    cfg.role != running.role || cfg.baud != running.baud
+    cfg.role != running.role
 }
 
 /// A name from the wire. Names on the wire are MacRoman, but until we have a

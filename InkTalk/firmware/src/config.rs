@@ -5,7 +5,7 @@
 //! (see core1.rs PARK_REQUEST), because core 1 otherwise executes from XIP
 //! flash and an erase would stall it mid-fetch.
 //!
-//! Role and baud changes take effect at the next boot; the printer name
+//! A role change takes effect at the next boot; the printer name
 //! re-registers live.
 
 use core::sync::atomic::Ordering;
@@ -22,12 +22,8 @@ use tailtalk_core::{imagewriter, stylewriter};
 pub const FLASH_SIZE: usize = 2 * 1024 * 1024;
 pub const CONFIG_OFFSET: u32 = (FLASH_SIZE - 4096) as u32;
 const MAGIC: u32 = 0x496E_6B54; // "InkT"
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const BLOCK_LEN: usize = 256;
-
-/// Printer port baud rates we accept, whether from a client or the debug
-/// shell.
-pub const BAUD_RANGE: core::ops::RangeInclusive<u32> = inkproto::BAUD_RANGE;
 
 /// Checks a printer name the way the config wants it: 1-31 bytes, with none
 /// of the NBP delimiters or wildcards in it.
@@ -47,6 +43,7 @@ pub static FLASH_HANDLE: Mutex<ThreadModeRawMutex, Option<ConfigFlash>> = Mutex:
 pub enum Role {
     StyleWriter = 0,
     ImageWriter = 1,
+    ImageWriterLQ = 2,
 }
 
 impl Role {
@@ -54,6 +51,7 @@ impl Role {
         match v {
             0 => Some(Role::StyleWriter),
             1 => Some(Role::ImageWriter),
+            2 => Some(Role::ImageWriterLQ),
             _ => None,
         }
     }
@@ -62,6 +60,7 @@ impl Role {
         match self {
             Role::StyleWriter => "stylewriter",
             Role::ImageWriter => "imagewriter",
+            Role::ImageWriterLQ => "imagewriter-lq",
         }
     }
 
@@ -69,7 +68,18 @@ impl Role {
     pub const fn nbp_types(self) -> &'static [&'static str] {
         match self {
             Role::StyleWriter => &[stylewriter::NBP_TYPE, stylewriter::NBP_TYPE_1200],
-            Role::ImageWriter => &[imagewriter::NBP_TYPE, imagewriter::NBP_TYPE_LQ],
+            Role::ImageWriter => &[imagewriter::NBP_TYPE],
+            Role::ImageWriterLQ => &[imagewriter::NBP_TYPE_LQ],
+        }
+    }
+
+    /// The printer port baud rate. An ImageWriter's is set on its DIP
+    /// switches, and these are the II's and LQ's factory settings.
+    pub const fn baud(self) -> u32 {
+        match self {
+            Role::StyleWriter => 57_600,
+            Role::ImageWriter => 9_600,
+            Role::ImageWriterLQ => 19_200,
         }
     }
 }
@@ -79,7 +89,6 @@ pub struct Config {
     pub role: Role,
     /// NBP object name: a Str31, like the adapters we emulate.
     pub name: heapless::String<31>,
-    pub baud: u32,
     /// The NBP type the printer last identified as, registered at boot.
     pub nbp_type: &'static str,
     /// What node address we last used
@@ -91,9 +100,6 @@ impl Default for Config {
         Self {
             role: Role::StyleWriter,
             name: heapless::String::try_from("InkTalk").unwrap(),
-            // A StyleWriter talks at 57600 baud, and the default role is
-            // StyleWriter, so default the port to match.
-            baud: 57_600,
             // The default NBP type for if we have no saved config
             nbp_type: stylewriter::NBP_TYPE,
             node: None,
@@ -138,7 +144,6 @@ impl Config {
         b[5] = self.role as u8;
         b[6] = self.name.len() as u8;
         b[7..7 + self.name.len()].copy_from_slice(self.name.as_bytes());
-        b[40..44].copy_from_slice(&self.baud.to_le_bytes());
         b[44] = Self::NBP_TYPES.iter().position(|&t| t == self.nbp_type).map_or(0xFF, |i| i as u8);
         b[45] = self.node.unwrap_or(0xFF);
         b
@@ -148,25 +153,26 @@ impl Config {
         if b.len() < BLOCK_LEN || u32::from_le_bytes([b[0], b[1], b[2], b[3]]) != MAGIC {
             return None;
         }
-        if b[4] != VERSION {
+        let version = b[4];
+        if !(1..=VERSION).contains(&version) {
             return None;
         }
-        let role = Role::from_u8(b[5])?;
+        let mut role = Role::from_u8(b[5])?;
         let name_len = (b[6] as usize).min(31);
         let name_str = core::str::from_utf8(&b[7..7 + name_len]).ok()?;
         let name = heapless::String::try_from(name_str).ok()?;
-        let baud = u32::from_le_bytes([b[40], b[41], b[42], b[43]]);
-        if !BAUD_RANGE.contains(&baud) {
-            return None;
-        }
         let nbp_type = Self::NBP_TYPES
             .get(usize::from(b[44]))
             .copied()
             .unwrap_or(role.nbp_types()[0]);
+        // A version 1 block keeps an LQ in the ImageWriter role.
+        if version == 1 && role == Role::ImageWriter && nbp_type == imagewriter::NBP_TYPE_LQ {
+            role = Role::ImageWriterLQ;
+        }
 
         let node = Some(b[45]).filter(|&n| n != 0xFF);
 
-        Some(Self { role, name, baud, nbp_type, node })
+        Some(Self { role, name, nbp_type, node })
     }
 
     /// Apply `change` to the active config, then save it to flash if the config changes

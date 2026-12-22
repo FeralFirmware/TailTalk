@@ -238,7 +238,7 @@ fn main() -> ! {
     let mut uid = [0u8; 8];
     let _ = flash.blocking_unique_id(&mut uid);
     let cfg = config::load(&mut flash);
-    info!("config: role={} baud={}", cfg.role as u8, cfg.baud);
+    info!("config: role={} baud={}", cfg.role as u8, cfg.role.baud());
 
     // ── LocalTalk PHY (configures PIO + pins, drops handles) ────────
     let pio0_spare = localtalk::phy::init_phy(
@@ -275,7 +275,7 @@ fn main() -> ! {
     static UART_TX_BUF: StaticCell<[u8; 512]> = StaticCell::new();
     static UART_RX_BUF: StaticCell<[u8; 2048]> = StaticCell::new();
     let mut uart_config = embassy_rp::uart::Config::default();
-    uart_config.baudrate = cfg.baud;
+    uart_config.baudrate = cfg.role.baud();
     let uart = BufferedUart::new(
         p.UART0,
         p.PIN_28,
@@ -320,7 +320,6 @@ fn main() -> ! {
     let role = cfg.role;
     let name = cfg.name.clone();
     let nbp_type = cfg.boot_nbp_type();
-    let baud = cfg.baud;
     let node = cfg.node;
     let executor0 = EXECUTOR0.init(Executor::new());
     executor0.run(|spawner| {
@@ -328,8 +327,8 @@ fn main() -> ! {
         spawner.spawn(defmt::unwrap!(usb_run_task(usb_run)));
         spawner.spawn(defmt::unwrap!(debug::run(debug_cdc, &SHARED)));
         spawner.spawn(defmt::unwrap!(rx_dispatch_task(&SHARED)));
-        stack_task::start(&spawner, &SHARED, role, name, nbp_type, node, baud);
-        spawner.spawn(defmt::unwrap!(printer::tx_run(uart_tx, fast_tx, baud)));
+        stack_task::start(&spawner, &SHARED, role, name, nbp_type, node);
+        spawner.spawn(defmt::unwrap!(printer::tx_run(uart_tx, fast_tx, role.baud())));
         spawner.spawn(defmt::unwrap!(printer::rx_run(uart_rx, fast_rx)));
         spawner.spawn(defmt::unwrap!(printer::handshake_run()));
         spawner.spawn(defmt::unwrap!(led::run(led_tx_blue, led_rx_green)));

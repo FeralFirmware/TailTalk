@@ -138,9 +138,8 @@ fn rosc_seed() -> u32 {
     if seed == 0 { 0xDEAD_BEEF } else { seed }
 }
 
-/// Bring the node up and start serving `role` as `name`. `baud` is what the
-/// printer port was set to at boot.
-pub fn start(spawner: &Spawner, shared: &'static SharedState, role: Role, name: heapless::String<31>, nbp_type: &'static str, node: Option<u8>, baud: u32) {
+/// Bring the node up and start serving `role` as `name`.
+pub fn start(spawner: &Spawner, shared: &'static SharedState, role: Role, name: heapless::String<31>, nbp_type: &'static str, node: Option<u8>) {
     let state = STATE.init(NetState::new(StackConfig {
         node_class: NodeClass::Server,
         seed: rosc_seed(),
@@ -153,7 +152,7 @@ pub fn start(spawner: &Spawner, shared: &'static SharedState, role: Role, name: 
     let _ = NET.init(net);
     spawner.spawn(defmt::unwrap!(run_node(runner)));
     spawner.spawn(defmt::unwrap!(serve_printer(shared, net, role, name, nbp_type)));
-    spawner.spawn(defmt::unwrap!(control::run(shared, net, control::Running { role, baud })));
+    spawner.spawn(defmt::unwrap!(control::run(shared, net, control::Running { role })));
 }
 
 #[embassy_executor::task]
@@ -173,7 +172,7 @@ async fn serve_printer(
         // The port follows a Colour StyleWriter's fast mode on HSKi
         // (fast_clock.rs), and a StyleWriter II or 1200's at 230,400 baud.
         Role::StyleWriter => Printer::stylewriter(net, name, nbp_type, FastClock::Supported),
-        Role::ImageWriter => Printer::imagewriter(net, name, nbp_type),
+        Role::ImageWriter | Role::ImageWriterLQ => Printer::imagewriter(net, name, nbp_type),
     };
     // A name that cannot be registered would leave the printer invisible
     // until someone set another from the debug shell, so fall back instead.
