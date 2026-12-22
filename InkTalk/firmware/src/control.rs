@@ -170,7 +170,6 @@ async fn handle(frame: &[u8], out: &mut [u8], ctx: &mut Ctx) -> (usize, bool) {
             cmd::HELLO => hello(&mut w).map(|()| err::NO_ERR),
             cmd::INFO => info(&mut w, ctx).await.map(|()| err::NO_ERR),
             cmd::SET_CONFIG => set_config(&mut w, items, ctx, &mut reboot).await,
-            cmd::REBOOT if JOB_ACTIVE.load(Ordering::Relaxed) => Ok(err::BUSY),
             cmd::REBOOT => {
                 reboot = true;
                 w.boolean(tag::REBOOTING, true).map(|()| err::NO_ERR)
@@ -251,11 +250,8 @@ async fn set_config(w: &mut FrameWriter<'_>, items: Items<'_>, ctx: &mut Ctx, re
         }
     }
 
-    // Restarting in the middle of a job would cut the page off.
+    // A new role restarts us even mid-job, abandoning the job.
     let restart = needs_restart(&cfg, &ctx.running);
-    if restart && JOB_ACTIVE.load(Ordering::Relaxed) {
-        return Ok(err::BUSY);
-    }
 
     if let Some(name) = new_name {
         if ctx.printer_name.get().as_deref() != Some(name.as_str()) {

@@ -71,10 +71,10 @@ pub mod cmd {
     /// Changes either of the `NAME` and `ROLE` settings and saves them.
     /// Either every item is applied or none are. A new name is registered
     /// right away and in the case of a role change is done with an automatic
-    /// reboot. Role changes are refused with `BUSY` whilst a job is printing.
+    /// reboot, even whilst a job is printing, which abandons the job.
     pub const SET_CONFIG: OSType = ostype(b"SETC");
-    /// Restarts the device once the reply is acknowledged. Refused while a
-    /// job is printing.
+    /// Restarts the device once the reply is acknowledged, even whilst a job
+    /// is printing, which abandons the job.
     pub const REBOOT: OSType = ostype(b"BOOT");
 }
 
@@ -146,7 +146,7 @@ pub mod err {
     pub const PARAM: i16 = -50;
     /// The items do not add up to the frame.
     pub const BAD_FRAME: i16 = -29001;
-    /// Refused while a print job is in progress.
+    /// Not ready yet, just after boot. Try again in a moment.
     pub const BUSY: i16 = -29002;
     /// Writing flash failed.
     pub const FLASH: i16 = -29003;
