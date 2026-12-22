@@ -849,7 +849,7 @@ version = "0.1.0"
 
 [[package]]
 name = "inktalk-firmware"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
@@ -1545,14 +1545,14 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-core"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "tailtalk-packets",
 ]
 
 [[package]]
 name = "tailtalk-net"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "embassy-futures",
  "embassy-sync",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "tailtalk-packets"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
