@@ -248,7 +248,7 @@ fn check(result: i16, reply: &[u8]) -> anyhow::Result<()> {
         err::UNIMPLEMENTED => "the InkTalk does not know this command; its firmware may be older",
         err::PARAM => "the InkTalk refused a value",
         err::BAD_FRAME => "the InkTalk could not read the request",
-        err::BUSY => "the InkTalk is printing; try again when the job is done",
+        err::BUSY => "the InkTalk is still starting up; try again in a moment",
         err::FLASH => "the InkTalk could not save its settings",
         err::UNKNOWN_TAG => "the InkTalk does not know a setting",
         err::INTERNAL => "the InkTalk failed to build its reply",
