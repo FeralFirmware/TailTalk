@@ -384,7 +384,6 @@ enum Settings {
 struct InkTalkSettings {
     name: String,
     mode: Mode,
-    baud: u32,
 }
 
 #[derive(Clone)]
@@ -822,8 +821,8 @@ async fn query_inktalk(ddp: &DdpHandle, addr: AdspAddress, emulated_stylewriter:
     let can_clean = emulated_stylewriter
         && info.mode == Some(Mode::StyleWriter)
         && info.printer_model.as_deref().is_some_and(|m| !m.is_empty() && m != ORIGINAL_STYLEWRITER_MODEL);
-    let settings = match (info.name.or(info.live_name), info.mode, info.baud) {
-        (Some(name), Some(mode), Some(baud)) => Some(Settings::InkTalk(InkTalkSettings { name, mode, baud })),
+    let settings = match (info.name.or(info.live_name), info.mode) {
+        (Some(name), Some(mode)) => Some(Settings::InkTalk(InkTalkSettings { name, mode })),
         _ => anyhow::bail!("the InkTalk did not report its settings"),
     };
     Ok(Queried { lines, settings, can_clean })
@@ -1197,8 +1196,6 @@ pub fn open(
     window.set_ping_size_min(MIN_PING_BYTES as i32);
     window.set_ping_size_max(MAX_ECHO_DATA as i32);
     window.set_ping_count_max(MAX_PING_COUNT as i32);
-    window.set_baud_min(*inkproto::BAUD_RANGE.start() as i32);
-    window.set_baud_max(*inkproto::BAUD_RANGE.end() as i32);
 
     // Discovered devices, kept 1:1 with the Slint model rows so a row index
     // maps back to a real AppleTalk address.
@@ -1616,11 +1613,10 @@ pub fn open(
                 }
                 DeviceKind::InkTalk => {
                     let mode = Mode::from_index(w.get_inktalk_mode_index());
-                    let baud = w.get_inktalk_baud().max(0) as u32;
                     let reselect = reselect.clone();
                     rt.spawn(async move {
                         let addr = device.adsp_print_addr();
-                        match inktalk::configure(&ddp, addr, &name, mode, baud).await {
+                        match inktalk::configure(&ddp, addr, &name, mode).await {
                             // Only the name changed, so it was applied live.
                             Ok(false) => {
                                 let msg = format!("Saved. The InkTalk is now \"{name}\".");
@@ -1898,7 +1894,6 @@ fn apply_settings(
         Some(Settings::InkTalk(s)) => {
             w.set_edit_name(s.name.as_str().into());
             w.set_inktalk_mode_index(s.mode.index());
-            w.set_inktalk_baud(s.baud as i32);
             rename_row(w, discovered, index, &s.name);
             // We hide the emulated printer's own registration, so this is where
             // the sidebar shows which printer the box is pretending to be.

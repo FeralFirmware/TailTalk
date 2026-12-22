@@ -17,18 +17,24 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Mode {
     StyleWriter,
     ImageWriter,
+    ImageWriterLQ,
 }
 
 impl Mode {
     /// Index order must match the Mode ComboBox in `network_explorer.slint`.
     pub fn from_index(i: i32) -> Mode {
-        if i == 1 { Mode::ImageWriter } else { Mode::StyleWriter }
+        match i {
+            1 => Mode::ImageWriter,
+            2 => Mode::ImageWriterLQ,
+            _ => Mode::StyleWriter,
+        }
     }
 
     pub fn index(self) -> i32 {
         match self {
             Mode::StyleWriter => 0,
             Mode::ImageWriter => 1,
+            Mode::ImageWriterLQ => 2,
         }
     }
 
@@ -36,6 +42,7 @@ impl Mode {
         match v {
             inkproto::role::STYLEWRITER => Some(Mode::StyleWriter),
             inkproto::role::IMAGEWRITER => Some(Mode::ImageWriter),
+            inkproto::role::IMAGEWRITER_LQ => Some(Mode::ImageWriterLQ),
             _ => None,
         }
     }
@@ -44,6 +51,7 @@ impl Mode {
         match self {
             Mode::StyleWriter => inkproto::role::STYLEWRITER,
             Mode::ImageWriter => inkproto::role::IMAGEWRITER,
+            Mode::ImageWriterLQ => inkproto::role::IMAGEWRITER_LQ,
         }
     }
 
@@ -51,6 +59,7 @@ impl Mode {
         match self {
             Mode::StyleWriter => "Color StyleWriter",
             Mode::ImageWriter => "ImageWriter",
+            Mode::ImageWriterLQ => "ImageWriter LQ",
         }
     }
 }
@@ -172,28 +181,19 @@ async fn query_on(session: &mut Session) -> anyhow::Result<Info> {
 }
 
 /// Apply and save new settings. Returns whether the device is restarting to
-/// pick them up, which it does for a new mode or baud rate.
+/// pick them up, which it does for a new mode.
 pub async fn configure(
     ddp: &DdpHandle,
     addr: AdspAddress,
     name: &str,
     mode: Mode,
-    baud: u32,
 ) -> anyhow::Result<bool> {
     validate_name(name)?;
-    if !inkproto::BAUD_RANGE.contains(&baud) {
-        anyhow::bail!(
-            "baud rate must be {}–{}",
-            inkproto::BAUD_RANGE.start(),
-            inkproto::BAUD_RANGE.end()
-        );
-    }
     let mut session = Session::open(ddp, addr).await?;
     let result = session
         .request(cmd::SET_CONFIG, |w| {
             w.pstr(tag::NAME, name.as_bytes())?;
-            w.u16(tag::ROLE, mode.wire())?;
-            w.u32(tag::BAUD, baud)
+            w.u16(tag::ROLE, mode.wire())
         })
         .await;
     // Only close the connection if the device is staying up. A restarting

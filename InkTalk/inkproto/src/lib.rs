@@ -33,7 +33,7 @@
 
 /// Bumped when an existing command or tag changes meaning. Adding tags or
 /// commands does not bump it.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// The NBP type the control listener registers under.
 pub const NBP_TYPE: &str = "InkTalk";
@@ -50,9 +50,6 @@ pub const MAX_FRAME_LEN: usize = 1024;
 
 /// Longest printer name, in bytes: a Str31.
 pub const MAX_NAME_LEN: usize = 31;
-
-/// Printer port baud rates the device accepts.
-pub const BAUD_RANGE: core::ops::RangeInclusive<u32> = 300..=1_000_000;
 
 /// A Mac `OSType`: four characters, big-endian.
 pub type OSType = u32;
@@ -71,12 +68,10 @@ pub mod cmd {
     pub const HELLO: OSType = ostype(b"HELO");
     /// Replies with the configuration and status items.
     pub const INFO: OSType = ostype(b"INFO");
-    /// Changes any of the `NAME`, `ROLE` and `BAUD` settings and saves them.
+    /// Changes either of the `NAME` and `ROLE` settings and saves them.
     /// Either every item is applied or none are. A new name is registered
-    /// right away, but a new role or baud rate needs a restart, which the
-    /// device does by itself after replying (the reply's `REBOOTING` item
-    /// says so). Role and baud changes are refused with `BUSY` while a job
-    /// is printing.
+    /// right away and in the case of a role change is done with an automatic
+    /// reboot. Role changes are refused with `BUSY` whilst a job is printing.
     pub const SET_CONFIG: OSType = ostype(b"SETC");
     /// Restarts the device once the reply is acknowledged. Refused while a
     /// job is printing.
@@ -98,7 +93,7 @@ pub mod tag {
     pub const NAME: OSType = ostype(b"name");
     /// UInt16: the configured role, see [`super::role`].
     pub const ROLE: OSType = ostype(b"role");
-    /// UInt32: the configured printer port baud rate.
+    /// UInt32: the printer port baud rate, which the role sets.
     pub const BAUD: OSType = ostype(b"baud");
 
     /// Str31: the name the printer is currently registered under. This only
@@ -137,6 +132,7 @@ pub mod tag {
 pub mod role {
     pub const STYLEWRITER: u16 = 0;
     pub const IMAGEWRITER: u16 = 1;
+    pub const IMAGEWRITER_LQ: u16 = 2;
 }
 
 /// `OSErr` results. We reuse the standard Mac OS codes where one fits, and

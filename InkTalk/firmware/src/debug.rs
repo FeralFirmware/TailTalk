@@ -80,10 +80,9 @@ commands:\r\n\
   s         show status/counters\r\n\
   p         TX known test frame via CSMA\r\n\
   g         show config\r\n\
-  r X       set role (0=stylewriter 1=imagewriter)\r\n\
+  r X       set role (0=stylewriter 1=imagewriter 2=imagewriter-lq)\r\n\
   e NAME    set printer name\r\n\
-  u BAUD    set printer UART baud\r\n\
-  v         save config to flash (role/baud apply on reboot)\r\n\
+  v         save config to flash (role applies on reboot)\r\n\
   h         toggle printer CTS handshake on GP18 (on by default)\r\n\
   w HEX     send raw bytes to the printer UART (FFFFFF31=status)\r\n\
   l         printer UART internal loopback self-test\r\n\
@@ -314,7 +313,6 @@ async fn dispatch_cmd(
         b'd' => cmd_directed(cdc, shared, args).await,
         b'r' => cmd_set_role(cdc, args).await,
         b'e' => cmd_set_name(cdc, args).await,
-        b'u' => cmd_set_baud(cdc, args).await,
         b'w' | b'W' => cmd_printer_write(cdc, args).await,
         _ => {
             write_chunked(cdc, b"ERR:unknown\r\n").await
@@ -335,7 +333,7 @@ async fn format_config() -> heapless::String<192> {
                 "role={} name={} baud={}\r\n(unsaved changes apply after 'v' + reboot)\r\n",
                 cfg.role.name(),
                 cfg.name.as_str(),
-                cfg.baud
+                cfg.role.baud()
             );
         }
         None => {
@@ -347,35 +345,16 @@ async fn format_config() -> heapless::String<192> {
 
 async fn cmd_set_role(cdc: &mut Cdc, args: &[u8]) -> Result<(), EndpointError> {
     let Some(v) = args.first().and_then(|c| (*c as char).to_digit(10)) else {
-        return write_chunked(cdc, b"ERR:role 0-1\r\n").await;
+        return write_chunked(cdc, b"ERR:role 0-2\r\n").await;
     };
     let Some(role) = crate::config::Role::from_u8(v as u8) else {
-        return write_chunked(cdc, b"ERR:role 0-1\r\n").await;
+        return write_chunked(cdc, b"ERR:role 0-2\r\n").await;
     };
-    let baud = {
-        let mut guard = crate::config::ACTIVE.lock().await;
-        match guard.as_mut() {
-            Some(cfg) => {
-                cfg.role = role;
-                cfg.baud
-            }
-            None => return write_chunked(cdc, b"ERR:no config\r\n").await,
-        }
-    };
-    // The baud rate does not follow the role, and the roles do not agree on
-    // one. A StyleWriter talks at 57600, while an ImageWriter's serial rate is
-    // whatever its DIP switches say. Saying the rate here puts the mismatch in
-    // front of whoever just changed the role, which is the moment it is
-    // created.
-    let mut out: heapless::String<96> = heapless::String::new();
-    let _ = core::fmt::Write::write_fmt(
-        &mut out,
-        core::format_args!(
-            "ROLE SET, baud still {} (change with u)\r\nsave with v, applies on reboot\r\n",
-            baud
-        ),
-    );
-    write_chunked(cdc, out.as_bytes()).await
+    let loaded = crate::config::ACTIVE.lock().await.as_mut().map(|cfg| cfg.role = role).is_some();
+    if !loaded {
+        return write_chunked(cdc, b"ERR:no config\r\n").await;
+    }
+    write_chunked(cdc, b"ROLE SET (save with v, applies on reboot)\r\n").await
 }
 
 async fn cmd_set_name(cdc: &mut Cdc, args: &[u8]) -> Result<(), EndpointError> {
@@ -390,29 +369,6 @@ async fn cmd_set_name(cdc: &mut Cdc, args: &[u8]) -> Result<(), EndpointError> {
         cfg.name = name;
     }
     write_chunked(cdc, b"NAME SET (save with v, applies on reboot)\r\n").await
-}
-
-async fn cmd_set_baud(cdc: &mut Cdc, args: &[u8]) -> Result<(), EndpointError> {
-    let mut baud = 0u32;
-    let mut any = false;
-    for &c in args {
-        match c {
-            b'0'..=b'9' => {
-                any = true;
-                baud = baud.saturating_mul(10).saturating_add((c - b'0') as u32);
-            }
-            b' ' => {}
-            _ => return write_chunked(cdc, b"ERR:bad baud\r\n").await,
-        }
-    }
-    if !any || !crate::config::BAUD_RANGE.contains(&baud) {
-        return write_chunked(cdc, b"ERR:baud 300-1000000\r\n").await;
-    }
-    let mut guard = crate::config::ACTIVE.lock().await;
-    if let Some(cfg) = guard.as_mut() {
-        cfg.baud = baud;
-    }
-    write_chunked(cdc, b"BAUD SET (save with v, applies on reboot)\r\n").await
 }
 
 async fn cmd_save(cdc: &mut Cdc, shared: &'static SharedState) -> Result<(), EndpointError> {
