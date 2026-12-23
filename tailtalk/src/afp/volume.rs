@@ -603,7 +603,7 @@ fn register_mangle_if_needed(tree: &sled::Tree, afp_name: &str, posix_name: &str
 
 /// Returns true if `path` represents an AFP empty path — either a zero-length OS string
 /// or one composed entirely of null bytes (the AFP wire encoding for "this node itself").
-fn afp_path_is_empty(path: &Path) -> bool {
+pub(super) fn afp_path_is_empty(path: &Path) -> bool {
     path.as_os_str().is_empty()
         || path
             .as_os_str()

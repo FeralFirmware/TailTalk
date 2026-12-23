@@ -466,3 +466,41 @@ impl Asp {
         Ok(AspHandle { accept_tx })
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// The client end of an [`AspSession`] with no transport underneath it.
+    pub(crate) struct TestSession {
+        command_tx: mpsc::Sender<AspCommand>,
+    }
+
+    impl TestSession {
+        pub(crate) fn new() -> (Self, AspSession) {
+            let (command_tx, command_rx) = mpsc::channel(1);
+            let (cmd_tx, _) = mpsc::channel(1);
+            let session = AspSession {
+                id: 1,
+                remote_addr: Default::default(),
+                session_addr: Default::default(),
+                command_rx,
+                atp_req: crate::atp::AtpRequestor { cmd_tx, socket_number: 0 },
+            };
+            (Self { command_tx }, session)
+        }
+
+        pub(crate) async fn send(&self, data: Vec<u8>) -> AspCommandResponse {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let command = AspCommand {
+                sequence_number: 0,
+                client_address: Default::default(),
+                data,
+                atp_max_response_bytes: 4624,
+                reply_tx,
+            };
+            self.command_tx.send(command).await.unwrap();
+            reply_rx.await.unwrap()
+        }
+    }
+}
