@@ -1,4 +1,4 @@
-use crate::afp::volume::afp_path_to_posix;
+use crate::afp::volume::{afp_path_is_empty, afp_path_to_posix};
 use crate::afp::Volume;
 use encoding_rs::MACINTOSH;
 use crate::asp::{Asp, AspCommandResponse, AspHandle, AspSession};
@@ -683,7 +683,10 @@ impl AspSession {
             cmd.directory_id, path_name_buf, file_bitmap
         );
 
-        if cmd.directory_id == 1 {
+        // Directory ID 1 on its own is the synthetic parent of the root. Paired with
+        // the volume name it is the root itself, which the Finder uses to load and
+        // store the root window's view, so only the bare ID is rejected.
+        if cmd.directory_id == 1 && afp_path_is_empty(&path_name_buf) {
             debug!("AFP FPGetFileParms resp: err=ObjectNotFound (dir_id=1)");
             command.send_reply(create_error_reply(AfpError::ObjectNotFound))?;
             return Ok(());
@@ -745,7 +748,7 @@ impl AspSession {
             cmd.directory_id, path_name_buf, dir_bitmap
         );
 
-        if cmd.directory_id == 1 {
+        if cmd.directory_id == 1 && afp_path_is_empty(&path_name_buf) {
             debug!("AFP FPGetDirParms resp: err=ObjectNotFound (dir_id=1)");
             command.send_reply(create_error_reply(AfpError::ObjectNotFound))?;
             return Ok(());
@@ -850,7 +853,7 @@ impl AspSession {
             cmd.directory_id, path_name_buf, file_bitmap, dir_bitmap
         );
 
-        if cmd.directory_id == 1 {
+        if cmd.directory_id == 1 && afp_path_is_empty(&path_name_buf) {
             debug!("AFP FPGetFileDirParms resp: err=ObjectNotFound (dir_id=1)");
             command.send_reply(create_error_reply(AfpError::ObjectNotFound))?;
             return Ok(());
@@ -922,7 +925,7 @@ impl AspSession {
             cmd.directory_id, path_name_buf, file_bitmap
         );
 
-        if cmd.directory_id == 1 {
+        if cmd.directory_id == 1 && afp_path_is_empty(&path_name_buf) {
             debug!("AFP FPSetFileDirParms resp: err=ObjectNotFound (dir_id=1)");
             command.send_reply(create_error_reply(AfpError::ObjectNotFound))?;
             return Ok(());
@@ -1939,5 +1942,79 @@ fn afp_cmd_name(code: u8) -> &'static str {
         58 => "FPGetComment",
         192 => "FPAddIcon",
         _ => "FPUnknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asp::test_support::TestSession;
+
+    const FINDER_INFO: u16 = 1 << 5;
+    const FP_GET_FILE_DIR_PARMS: u8 = 34;
+    const FP_SET_FILE_DIR_PARMS: u8 = 35;
+
+    fn request(cmd: u8, dir_id: u32, bitmaps: &[u16], name: &str, params: &[u8]) -> Vec<u8> {
+        let mut data = vec![cmd, 0];
+        data.extend_from_slice(&AFP_VOLUME_ID.to_be_bytes());
+        data.extend_from_slice(&dir_id.to_be_bytes());
+        for bitmap in bitmaps {
+            data.extend_from_slice(&bitmap.to_be_bytes());
+        }
+        data.push(2); // long name
+        data.push(name.len() as u8);
+        data.extend_from_slice(name.as_bytes());
+        if !params.is_empty() {
+            if !data.len().is_multiple_of(2) {
+                data.push(0);
+            }
+            data.extend_from_slice(params);
+        }
+        data
+    }
+
+    fn mount(config: &Arc<AfpServerConfig>, db: &sled::Db) -> TestSession {
+        let (client, session) = TestSession::new();
+        let (config, db) = (config.clone(), db.clone());
+        tokio::spawn(async move { session.handle_session(config, db).await });
+        client
+    }
+
+    /// The Finder addresses the root as (parent-of-root, volume name) when it saves
+    /// the window's view, and expects to find it again on the next mount.
+    #[tokio::test]
+    async fn root_finder_info_survives_remount() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let config = Arc::new(AfpServerConfig {
+            volume_path: dir.path().to_path_buf(),
+            volume_name: "Share".to_string(),
+            ..Default::default()
+        });
+
+        // DInfo: frRect, frFlags, frLocation, frView
+        let mut info = [0u8; 32];
+        info[..8].copy_from_slice(&[0, 50, 0, 20, 1, 0, 1, 144]);
+        info[14..16].copy_from_slice(&0x0300u16.to_be_bytes());
+
+        let first = mount(&config, &db);
+        let set = request(FP_SET_FILE_DIR_PARMS, 1, &[FINDER_INFO], "Share", &info);
+        assert_eq!(first.send(set).await.result, [0; 4]);
+        drop(first);
+
+        let second = mount(&config, &db);
+        for (dir_id, name) in [(1, "Share"), (2, "")] {
+            let get = request(FP_GET_FILE_DIR_PARMS, dir_id, &[0, FINDER_INFO], name, &[]);
+            let reply = second.send(get).await;
+            assert_eq!(reply.result, [0; 4], "dir_id={dir_id}");
+            assert_eq!(&reply.data[6..], &info, "dir_id={dir_id}");
+        }
+
+        // The parent of the root is still not an object of its own.
+        let not_found = create_error_reply(AfpError::ObjectNotFound).result;
+        let get = request(FP_GET_FILE_DIR_PARMS, 1, &[0, FINDER_INFO], "", &[]);
+        assert_eq!(second.send(get).await.result, not_found);
+        let set = request(FP_SET_FILE_DIR_PARMS, 1, &[FINDER_INFO], "", &info);
+        assert_eq!(second.send(set).await.result, not_found);
     }
 }
