@@ -15,11 +15,10 @@
 //!
 //! All functions are `no_std` and side-effect-free.
 
+use crate::MAX_FRAME_LEN;
 use crate::crc::{lt_crc, CrcCalculator};
+use crate::nodemap::NodeBitmap;
 use heapless::Vec;
-
-/// Maximum LocalTalk frame size (LLAP); see `codec::MAX_FRAME_LEN`.
-const MAX_FRAME_LEN: usize = 605;
 
 /// LLAP type codes for the control frames we care about.
 pub mod llap_type {
@@ -32,68 +31,66 @@ pub mod llap_type {
 /// A reassembled LLAP frame. Includes the trailing two FCS bytes.
 pub type Frame = Vec<u8, MAX_FRAME_LEN>;
 
-/// Validate a complete frame (LLAP header + body + 2 trailing FCS bytes).
-/// Returns `true` if the CRC residue is the canonical SDLC value.
-pub fn frame_crc_ok(frame: &[u8]) -> bool {
-    if frame.len() < 5 {
-        return false;
+/// The three bytes every LLAP frame starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub dest: u8,
+    pub src: u8,
+    pub kind: u8,
+}
+
+impl Header {
+    pub const BROADCAST: u8 = 0xFF;
+
+    /// `None` if `frame` is too short to have one.
+    pub fn of(frame: &[u8]) -> Option<Self> {
+        match *frame {
+            [dest, src, kind, ..] => Some(Self { dest, src, kind }),
+            _ => None,
+        }
     }
-    let mut crc = CrcCalculator::new();
-    crc.feed(frame);
-    crc.is_ok()
+
+    pub fn is_control(self) -> bool {
+        self.kind & 0x80 != 0
+    }
+
+    /// Whether this is the CTS for an RTS `our_src` sent to `their_dest`.
+    pub fn is_cts_for(self, our_src: u8, their_dest: u8) -> bool {
+        self == Self { dest: our_src, src: their_dest, kind: llap_type::CTS }
+    }
 }
 
-/// Compose a 5-byte ACK frame replying to an ENQ that targeted `node`.
-///
-/// LLAP convention: ACK carries `dest=src=node` because we are claiming
-/// to own that ID - matches `SendAck` in `one-chip.asm:893`.
-pub fn compose_ack(node: u8) -> [u8; 5] {
-    let mut f = [0u8; 5];
-    f[0] = node;
-    f[1] = node;
-    f[2] = llap_type::ACK;
-    let crc = lt_crc(&f[..3]);
-    f[3] = crc[0];
-    f[4] = crc[1];
-    f
-}
+/// A five-byte control frame, FCS included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlFrame([u8; 5]);
 
-/// Compose a 5-byte CTS frame replying to an RTS from `requester` that
-/// targeted `our_node`. Matches `SendCts` in `one-chip.asm:933`.
-pub fn compose_cts(requester: u8, our_node: u8) -> [u8; 5] {
-    let mut f = [0u8; 5];
-    f[0] = requester;
-    f[1] = our_node;
-    f[2] = llap_type::CTS;
-    let crc = lt_crc(&f[..3]);
-    f[3] = crc[0];
-    f[4] = crc[1];
-    f
-}
+impl ControlFrame {
+    /// The answer to an ENQ for `node`. It carries `node` as both source and
+    /// destination, as `SendAck` does in `one-chip.asm:893`.
+    pub fn ack(node: u8) -> Self {
+        Self::new(node, node, llap_type::ACK)
+    }
 
-/// Compose a 5-byte RTS frame: this node (src) is asking `dest` for
-/// permission to send a data frame. Matches `SendRts` in
-/// `one-chip.asm:853`.
-pub fn compose_rts(dest: u8, src: u8) -> [u8; 5] {
-    let mut f = [0u8; 5];
-    f[0] = dest;
-    f[1] = src;
-    f[2] = llap_type::RTS;
-    let crc = lt_crc(&f[..3]);
-    f[3] = crc[0];
-    f[4] = crc[1];
-    f
-}
+    /// The answer to an RTS from `requester`. Matches `SendCts` in
+    /// `one-chip.asm:933`.
+    pub fn cts(requester: u8, our_node: u8) -> Self {
+        Self::new(requester, our_node, llap_type::CTS)
+    }
 
-/// `true` if `frame` is a CTS that matches an outstanding RTS sent by
-/// `our_src` to `their_dest`. (The CTS we expect carries
-/// `dest=our_src, src=their_dest, type=CTS`.)
-pub fn cts_matches_pending(frame: &[u8], our_src: u8, their_dest: u8) -> bool {
-    frame.len() >= 5
-        && frame[0] == our_src
-        && frame[1] == their_dest
-        && frame[2] == llap_type::CTS
-        && frame_crc_ok(frame)
+    /// Asks `dest` for permission to send it a data frame. Matches `SendRts`
+    /// in `one-chip.asm:853`.
+    pub fn rts(dest: u8, src: u8) -> Self {
+        Self::new(dest, src, llap_type::RTS)
+    }
+
+    fn new(dest: u8, src: u8, kind: u8) -> Self {
+        let [lo, hi] = lt_crc(&[dest, src, kind]);
+        Self([dest, src, kind, lo, hi])
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 5] {
+        &self.0
+    }
 }
 
 /// Decision the autoresponder reaches for a received frame.
@@ -109,55 +106,32 @@ pub enum AutoReply {
 }
 
 impl AutoReply {
-    /// Serialize the reply to a 5-byte LLAP control frame ready for
-    /// PIO TX. Returns `None` if no reply is required.
-    pub fn into_frame(self) -> Option<[u8; 5]> {
-        match self {
-            AutoReply::None => None,
-            AutoReply::Ack { node } => Some(compose_ack(node)),
-            AutoReply::Cts {
-                requester,
-                our_node,
-            } => Some(compose_cts(requester, our_node)),
+    /// Decide whether a received frame requires an autonomous reply.
+    ///
+    /// Mirrors `DealWithFrame` (`one-chip.asm:704`): an intact ENQ to one of
+    /// `nodes` gets an ACK, and an RTS gets a CTS. Nothing else gets a reply.
+    /// A CTS answers an RTS of ours, which the caller has to match up itself.
+    pub fn for_frame(frame: &[u8], nodes: &NodeBitmap) -> Self {
+        let Some(h) = Header::of(frame) else {
+            return Self::None;
+        };
+        if !nodes.contains(h.dest) || !CrcCalculator::frame_ok(frame) {
+            return Self::None;
+        }
+        match h.kind {
+            llap_type::ENQ => Self::Ack { node: h.dest },
+            llap_type::RTS => Self::Cts { requester: h.src, our_node: h.dest },
+            _ => Self::None,
         }
     }
-}
 
-/// Decide whether a received frame requires an autonomous reply.
-///
-/// Mirrors `DealWithFrame` (`one-chip.asm:704`):
-/// - frame must have a valid CRC
-/// - frame must be a *control* frame (LLAP type bit 7 set)
-/// - destination must be in our node bitmap
-/// - for ENQ (type 0x81): reply with ACK
-/// - for RTS (type 0x84): reply with CTS
-/// - for CTS (type 0x85): the firmware needs to know we have a pending
-///   RTS to which this is the response; that pairing is stateful and
-///   lives outside this pure function. We just return `None` here.
-/// - other control frames (ACK and anything else): nothing to do.
-pub fn auto_reply(frame: &[u8], our_node: u8) -> AutoReply {
-    if !frame_crc_ok(frame) {
-        return AutoReply::None;
-    }
-    if frame.len() < 5 {
-        return AutoReply::None;
-    }
-    let dest = frame[0];
-    let src = frame[1];
-    let llap_type = frame[2];
-    if dest != our_node {
-        return AutoReply::None; // not addressed to us
-    }
-    if llap_type & 0x80 == 0 {
-        return AutoReply::None; // data frame
-    }
-    match llap_type {
-        llap_type::ENQ => AutoReply::Ack { node: dest },
-        llap_type::RTS => AutoReply::Cts {
-            requester: src,
-            our_node: dest,
-        },
-        _ => AutoReply::None,
+    /// The control frame to send, if any.
+    pub fn into_frame(self) -> Option<ControlFrame> {
+        match self {
+            Self::None => None,
+            Self::Ack { node } => Some(ControlFrame::ack(node)),
+            Self::Cts { requester, our_node } => Some(ControlFrame::cts(requester, our_node)),
+        }
     }
 }
 
@@ -300,62 +274,62 @@ mod tests {
 
     #[test]
     fn ack_round_trip_validates() {
-        let ack = compose_ack(0x42);
+        let ack = *ControlFrame::ack(0x42).as_bytes();
         assert_eq!(ack[0], 0x42);
         assert_eq!(ack[1], 0x42);
         assert_eq!(ack[2], 0x82);
-        assert!(frame_crc_ok(&ack));
+        assert!(CrcCalculator::frame_ok(&ack));
     }
 
     #[test]
     fn rts_round_trip_validates() {
-        let rts = compose_rts(0x10, 0x42);
+        let rts = *ControlFrame::rts(0x10, 0x42).as_bytes();
         assert_eq!(rts[0], 0x10);
         assert_eq!(rts[1], 0x42);
         assert_eq!(rts[2], llap_type::RTS);
-        assert!(frame_crc_ok(&rts));
+        assert!(CrcCalculator::frame_ok(&rts));
     }
 
     #[test]
     fn cts_matching() {
         // We sent RTS to node 0x10; we expect CTS back with
         // dest=us(0x42), src=them(0x10).
-        let cts = compose_cts(0x42, 0x10);
-        assert!(cts_matches_pending(&cts, 0x42, 0x10));
+        let cts = Header::of(ControlFrame::cts(0x42, 0x10).as_bytes()).unwrap();
+        assert!(cts.is_cts_for(0x42, 0x10));
         // Wrong pairings don't match.
-        assert!(!cts_matches_pending(&cts, 0x10, 0x42));
-        assert!(!cts_matches_pending(&cts, 0x42, 0x11));
+        assert!(!cts.is_cts_for(0x10, 0x42));
+        assert!(!cts.is_cts_for(0x42, 0x11));
     }
 
     #[test]
     fn cts_round_trip_validates() {
-        let cts = compose_cts(0x10, 0x42);
+        let cts = *ControlFrame::cts(0x10, 0x42).as_bytes();
         assert_eq!(cts[0], 0x10);
         assert_eq!(cts[1], 0x42);
         assert_eq!(cts[2], 0x85);
-        assert!(frame_crc_ok(&cts));
+        assert!(CrcCalculator::frame_ok(&cts));
     }
 
     #[test]
     fn auto_reply_enq_to_known_node_yields_ack() {
-        let our_node = 0x42;
+        let nodes = NodeBitmap::only(0x42);
         let enq = make_enq(0x42, 0xFF);
-        assert_eq!(auto_reply(&enq, our_node), AutoReply::Ack { node: 0x42 });
+        assert_eq!(AutoReply::for_frame(&enq, &nodes), AutoReply::Ack { node: 0x42 });
     }
 
     #[test]
     fn auto_reply_enq_to_unknown_node_is_none() {
-        let our_node = 0;
+        let nodes = NodeBitmap::empty();
         let enq = make_enq(0x42, 0xFF);
-        assert_eq!(auto_reply(&enq, our_node), AutoReply::None);
+        assert_eq!(AutoReply::for_frame(&enq, &nodes), AutoReply::None);
     }
 
     #[test]
     fn auto_reply_rts_to_known_node_yields_cts() {
-        let our_node = 0x42;
+        let nodes = NodeBitmap::only(0x42);
         let rts = make_rts(0x42, 0x10);
         assert_eq!(
-            auto_reply(&rts, our_node),
+            AutoReply::for_frame(&rts, &nodes),
             AutoReply::Cts {
                 requester: 0x10,
                 our_node: 0x42,
@@ -365,7 +339,7 @@ mod tests {
 
     #[test]
     fn auto_reply_data_frame_yields_ack() {
-        let our_node = 0x42;
+        let nodes = NodeBitmap::only(0x42);
         // data frame: type byte's high bit is 0
         let mut data_frame = [0u8; 10];
         data_frame[0] = 0x42;
@@ -379,15 +353,15 @@ mod tests {
         let c = lt_crc(&data_frame[..8]);
         data_frame[8] = c[0];
         data_frame[9] = c[1];
-        assert_eq!(auto_reply(&data_frame, our_node), AutoReply::None);
+        assert_eq!(AutoReply::for_frame(&data_frame, &nodes), AutoReply::None);
     }
 
     #[test]
     fn auto_reply_bad_crc_is_none() {
-        let our_node = 0x42;
+        let nodes = NodeBitmap::only(0x42);
         let mut enq = make_enq(0x42, 0xFF);
         enq[3] ^= 0xFF; // corrupt CRC
-        assert_eq!(auto_reply(&enq, our_node), AutoReply::None);
+        assert_eq!(AutoReply::for_frame(&enq, &nodes), AutoReply::None);
     }
 
     #[test]

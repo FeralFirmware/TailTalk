@@ -25,6 +25,9 @@ pub mod crc;
 pub mod fm0;
 pub mod hdlc;
 pub mod llap;
+pub mod tashtalk;
+pub mod nodemap;
+pub mod hub;
 
 /// Maximum LocalTalk frame payload, per LLAP. Buffers are sized from it.
 pub const MAX_FRAME_LEN: usize = 605;

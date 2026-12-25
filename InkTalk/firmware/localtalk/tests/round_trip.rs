@@ -8,12 +8,10 @@
 //! samples (mimicking the 8× oversampling that the PIO RX edge timer
 //! + software decoder would produce).
 
-use localtalk::crc::lt_crc;
+use localtalk::crc::{lt_crc, CrcCalculator};
 use localtalk::fm0::{Fm0Decoder, Fm0Encoder, Fm0Event};
 use localtalk::hdlc::{build_hdlc_bitstream, build_immediate_tx_buffer, build_tx_buffer};
-use localtalk::llap::{
-    compose_ack, compose_cts, compose_rts, frame_crc_ok, FrameAssembler, AsmEvent,
-};
+use localtalk::llap::{AsmEvent, ControlFrame, FrameAssembler};
 
 /// Build a frame with CRC from a header slice.
 fn with_crc(header: &[u8]) -> Vec<u8> {
@@ -102,34 +100,34 @@ fn round_trip_enq_frame() {
     let recovered = round_trip(&frame, 4);
     assert_eq!(recovered.len(), 1, "expected 1 frame, got {:?}", recovered);
     assert_eq!(recovered[0], frame);
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
 }
 
 #[test]
 fn round_trip_ack_frame() {
-    let ack = compose_ack(0x42); // already includes CRC
+    let ack = *ControlFrame::ack(0x42).as_bytes(); // already includes CRC
     let recovered = round_trip(&ack, 4);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0], ack.to_vec());
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
 }
 
 #[test]
 fn round_trip_rts_frame() {
-    let rts = compose_rts(0x10, 0x42);
+    let rts = *ControlFrame::rts(0x10, 0x42).as_bytes();
     let recovered = round_trip(&rts, 4);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0], rts.to_vec());
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
 }
 
 #[test]
 fn round_trip_cts_frame() {
-    let cts = compose_cts(0x42, 0x10);
+    let cts = *ControlFrame::cts(0x42, 0x10).as_bytes();
     let recovered = round_trip(&cts, 4);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0], cts.to_vec());
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
 }
 
 #[test]
@@ -146,7 +144,7 @@ fn round_trip_data_frame() {
     let recovered = round_trip(&frame, 4);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0], frame);
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
 }
 
 #[test]
@@ -162,7 +160,7 @@ fn round_trip_max_control_types() {
         let recovered = round_trip(&frame, 4);
         assert_eq!(recovered.len(), 1, "{label}: wrong frame count");
         assert_eq!(recovered[0], frame, "{label}: content mismatch");
-        assert!(frame_crc_ok(&recovered[0]), "{label}: CRC failed");
+        assert!(CrcCalculator::frame_ok(&recovered[0]), "{label}: CRC failed");
     }
 }
 
@@ -177,7 +175,7 @@ fn round_trip_all_ff_data() {
     let recovered = round_trip(&frame, 4);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0], frame);
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
 }
 
 #[test]
@@ -191,7 +189,7 @@ fn round_trip_all_zero_data() {
     let recovered = round_trip(&frame, 4);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0], frame);
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
 }
 
 // ── Clock tolerance tests ─────────────────────────────────────────────
@@ -222,19 +220,19 @@ fn tx_buffer_round_trip() {
     let wire = simulate_wire(&buf, 4);
     let recovered = decode_wire(&wire);
     assert_eq!(recovered.len(), 1);
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
     assert_eq!(recovered[0], frame);
 }
 
 #[test]
 fn immediate_tx_buffer_round_trip() {
-    let cts = compose_cts(0x42, 0x10); // already includes CRC
+    let cts = *ControlFrame::cts(0x42, 0x10).as_bytes(); // already includes CRC
     let buf = build_immediate_tx_buffer(&cts).unwrap();
 
     let wire = simulate_wire(&buf, 4);
     let recovered = decode_wire(&wire);
     assert_eq!(recovered.len(), 1);
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
     assert_eq!(recovered[0], cts.to_vec());
 }
 
@@ -242,8 +240,8 @@ fn immediate_tx_buffer_round_trip() {
 
 #[test]
 fn rts_cts_data_dialog() {
-    let rts = compose_rts(0x10, 0x42);
-    let cts = compose_cts(0x42, 0x10);
+    let rts = *ControlFrame::rts(0x10, 0x42).as_bytes();
+    let cts = *ControlFrame::cts(0x42, 0x10).as_bytes();
     let mut data_header = vec![0u8; 15];
     data_header[0] = 0x10;
     data_header[1] = 0x42;
@@ -255,32 +253,32 @@ fn rts_cts_data_dialog() {
 
     let rts_recovered = round_trip(&rts, 4);
     assert_eq!(rts_recovered.len(), 1);
-    assert!(frame_crc_ok(&rts_recovered[0]));
+    assert!(CrcCalculator::frame_ok(&rts_recovered[0]));
     assert_eq!(rts_recovered[0][2], 0x84); // RTS type
 
     let cts_recovered = round_trip(&cts, 4);
     assert_eq!(cts_recovered.len(), 1);
-    assert!(frame_crc_ok(&cts_recovered[0]));
+    assert!(CrcCalculator::frame_ok(&cts_recovered[0]));
     assert_eq!(cts_recovered[0][2], 0x85); // CTS type
 
     let data_recovered = round_trip(&data_frame, 4);
     assert_eq!(data_recovered.len(), 1);
-    assert!(frame_crc_ok(&data_recovered[0]));
+    assert!(CrcCalculator::frame_ok(&data_recovered[0]));
     assert_eq!(data_recovered[0], data_frame);
 }
 
 #[test]
 fn enq_ack_dialog() {
     let enq = with_crc(&[0x42u8, 0x01, 0x81]);
-    let ack = compose_ack(0x42);
+    let ack = *ControlFrame::ack(0x42).as_bytes();
 
     let enq_recovered = round_trip(&enq, 4);
     assert_eq!(enq_recovered.len(), 1);
-    assert!(frame_crc_ok(&enq_recovered[0]));
+    assert!(CrcCalculator::frame_ok(&enq_recovered[0]));
 
     let ack_recovered = round_trip(&ack, 4);
     assert_eq!(ack_recovered.len(), 1);
-    assert!(frame_crc_ok(&ack_recovered[0]));
+    assert!(CrcCalculator::frame_ok(&ack_recovered[0]));
     assert_eq!(ack_recovered[0], ack.to_vec());
 }
 
@@ -300,5 +298,5 @@ fn round_trip_large_data_frame() {
     let recovered = round_trip(&frame, 4);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0], frame);
-    assert!(frame_crc_ok(&recovered[0]));
+    assert!(CrcCalculator::frame_ok(&recovered[0]));
 }
