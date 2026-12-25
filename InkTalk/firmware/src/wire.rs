@@ -12,7 +12,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::Timer;
 use localtalk::MAX_FRAME_LEN;
 use localtalk::hdlc::{build_tx_buffer_into, Fm0Buffer, HdlcBits};
-use localtalk::llap::compose_rts;
+use localtalk::llap::ControlFrame;
 
 static TX_LOCK: Mutex<ThreadModeRawMutex, ()> = Mutex::new(());
 
@@ -61,9 +61,9 @@ pub async fn submit_tx(shared: &SharedState, frame: &[u8]) {
     slot.is_directed = is_directed;
 
     if is_directed {
-        let rts = compose_rts(slot.frame_dest, slot.frame_src);
+        let rts = ControlFrame::rts(slot.frame_dest, slot.frame_src);
         let rts_ok = unsafe {
-            build_tx_buffer_into(&rts, &mut TX_HDLC_BUF, &mut TX_FM0_BUF)
+            build_tx_buffer_into(rts.as_bytes(), &mut TX_HDLC_BUF, &mut TX_FM0_BUF)
         };
         if let Some(rts_len) = rts_ok {
             let rts_fm0 = unsafe { &TX_FM0_BUF };

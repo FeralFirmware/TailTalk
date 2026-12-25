@@ -28,7 +28,8 @@ use localtalk::bitstuff::{BitUnstuffer, UnstuffEvent, FLAG};
 use localtalk::MAX_FRAME_LEN;
 use localtalk::crc::CrcCalculator;
 use localtalk::fm0::Fm0Encoder;
-use localtalk::llap::{auto_reply, cts_matches_pending, frame_crc_ok, AsmEvent, FrameAssembler};
+use localtalk::llap::{AsmEvent, AutoReply, FrameAssembler, Header};
+use localtalk::nodemap::NodeBitmap;
 
 // ── Atomic flag bits ───────────────────────────────────────────────
 /// Core 0 has written a new node for the auto-reply engine.
@@ -670,7 +671,7 @@ impl RxEngine {
         let our_node = self.our_node;
         self.frames_seen = self.frames_seen.wrapping_add(1);
         let frame = self.assembler.current();
-        let crc_ok = frame_crc_ok(frame);
+        let crc_ok = CrcCalculator::frame_ok(frame);
 
         let analyzer = crate::debug::ANALYZER_MODE.load(Ordering::Relaxed);
 
@@ -704,7 +705,7 @@ impl RxEngine {
         }
 
         let reply = if crc_ok {
-            auto_reply(frame, our_node).into_frame()
+            AutoReply::for_frame(frame, &NodeBitmap::only(our_node)).into_frame()
         } else {
             None
         };
@@ -716,7 +717,7 @@ impl RxEngine {
         // Encode it now while the sender is still on its abort sequence, so
         // all we have left to do once the line goes quiet is start the DMA.
         if let Some(reply_frame) = reply {
-            let (word_count, fm0_len) = build_small_frame_dma(&reply_frame);
+            let (word_count, fm0_len) = build_small_frame_dma(reply_frame.as_bytes());
             self.pending = Some(PendingReply {
                 word_count,
                 fm0_len,
@@ -858,7 +859,7 @@ fn directed_tx(
         );
 
         // Listen for the CTS straight away: it is due within 200 us. If our
-        // own RTS echoes back, cts_matches_pending rejects it.
+        // own RTS echoes back, is_cts_for rejects it.
         let cts_wait_start = read_timer_us();
         // Window for the CTS to START arriving. The spec allows the peer
         // 200 us; this adds margin for its decode latency and ours, and
@@ -882,8 +883,8 @@ fn directed_tx(
                 Some(FRAME_END_MARKER) => {
                     if let Some(AsmEvent::FrameEnd) = cts_assembler.feed_flag() {
                         let frame = cts_assembler.current();
-                        if frame_crc_ok(frame)
-                            && cts_matches_pending(frame, our_src, their_dest)
+                        if CrcCalculator::frame_ok(frame)
+                            && Header::of(frame).is_some_and(|h| h.is_cts_for(our_src, their_dest))
                         {
                             push_rx(shared, frame, true);
                             got_cts = true;
@@ -909,8 +910,8 @@ fn directed_tx(
                             UnstuffEvent::Flag => {
                                 if let Some(AsmEvent::FrameEnd) = cts_assembler.feed_flag() {
                                     let frame = cts_assembler.current();
-                                    if frame_crc_ok(frame)
-                                        && cts_matches_pending(frame, our_src, their_dest)
+                                    if CrcCalculator::frame_ok(frame)
+                                        && Header::of(frame).is_some_and(|h| h.is_cts_for(our_src, their_dest))
                                     {
                                         push_rx(shared, frame, true);
                                         got_cts = true;

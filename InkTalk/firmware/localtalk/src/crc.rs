@@ -119,6 +119,13 @@ impl CrcCalculator {
         self.reg == POST_FRAME_RESIDUE
     }
 
+    /// Returns true if the CRC for this frame is valid.
+    pub fn frame_ok(frame: &[u8]) -> bool {
+        let mut crc = Self::new();
+        crc.feed(frame);
+        frame.len() >= 5 && crc.is_ok()
+    }
+
     /// Raw 16-bit running register (low byte = CRC1 in the PIC asm, high byte = CRC2).
     pub fn reg(&self) -> u16 {
         self.reg
