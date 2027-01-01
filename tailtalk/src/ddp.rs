@@ -41,6 +41,30 @@ impl DdpAddress {
     }
 }
 
+/// The shortest long-form DDP packet that fills an Ethernet frame by itself:
+/// 46 bytes of frame data less the 8-byte SNAP header.
+const MIN_ETHERNET_DDP: usize = 38;
+
+/// Zeros to add after `payload` so the frame needs no Ethernet padding.
+///
+/// Ethernet pads short frames, and some receivers drop a packet whose DDP
+/// length disagrees with the padded frame (a Newton on Wi-Fi, behind an access
+/// point that forwards the padding). Counting the filler as DDP data avoids
+/// that. Only done where the contents say where they end: NBP, and ADSP
+/// control packets, which carry no stream data. Not the ADSP packets that open
+/// a connection (codes 1 to 4): Newton OS insists on their exact length. See
+/// `short_packets_via` for those.
+fn filler(protocol: DdpProtocolType, payload: &[u8]) -> usize {
+    let self_delimiting = match protocol {
+        DdpProtocolType::Nbp => true,
+        DdpProtocolType::Adsp => {
+            payload.get(12).is_some_and(|d| d & 0x80 != 0 && !(1..=4).contains(&(d & 0x0F)))
+        }
+        _ => false,
+    };
+    if self_delimiting { MIN_ETHERNET_DDP.saturating_sub(DdpHeaders::LEN + payload.len()) } else { 0 }
+}
+
 struct OutboundPacket {
     dest: DdpAddress,
     src_sock: SockNum,
@@ -670,9 +694,14 @@ impl DdpProcessor {
         let use_short = matches!(dest_node, Node::LocalTalk(_)) && !self.route_table.has_router();
 
         let header_len = if use_short { 5 } else { DdpHeaders::LEN };
+        let filler = if matches!(dest_node, Node::LocalTalk(_)) {
+            0
+        } else {
+            filler(packet.protocol, &packet.payload)
+        };
         let headers = DdpHeaders {
             hop_count: 0,
-            len: packet.payload.len() + header_len,
+            len: packet.payload.len() + filler + header_len,
             chksum: 0,
             dest_network_num: packet.dest.addr.network_number,
             dest_sock_num: packet.dest.sock,
@@ -683,7 +712,7 @@ impl DdpProcessor {
             protocol_typ: packet.protocol,
         };
 
-        let payload_len = header_len + packet.payload.len();
+        let payload_len = header_len + packet.payload.len() + filler;
         let mut payload = vec![0u8; payload_len].into_boxed_slice();
 
         let header_size = if use_short {
@@ -701,7 +730,7 @@ impl DdpProcessor {
             size
         };
 
-        payload[header_size..].copy_from_slice(&packet.payload);
+        payload[header_size..header_size + packet.payload.len()].copy_from_slice(&packet.payload);
 
         // Compute and insert DDP checksum for long DDP (EtherTalk).
         // Per the spec, the checksum covers bytes 4..end (everything after the
