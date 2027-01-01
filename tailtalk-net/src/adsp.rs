@@ -36,6 +36,7 @@ use embedded_io_async::{ErrorKind, ErrorType, Read, Write};
 use tailtalk_core::Micros;
 use tailtalk_core::adsp::{ADSP_MAX_DATA, AdspEndpoint, AdspError as CoreError, AdspEvent};
 use tailtalk_core::ddp::Datagram;
+use tailtalk_packets::adsp::{AdspDescriptor, AdspPacket};
 use tailtalk_packets::ddp::DdpProtocolType;
 use tailtalk_packets::nbp::ServiceAddress;
 
@@ -268,16 +269,17 @@ impl AdspState {
                 }
             }
         }
-        self.update_window();
+        self.update_window(0);
     }
 
     /// Advertise the room left in the fullest receive queue. The endpoint
     /// has one window for all its connections, so the slowest reader sets
     /// it. Less than a packet's worth is advertised as none, so a peer is
     /// not coaxed into a trickle of tiny packets while a reader catches up.
-    fn update_window(&mut self) {
+    /// `arriving` bytes are counted as held already.
+    fn update_window(&mut self, arriving: usize) {
         let held = self.conns.values().map(|c| c.rx.len()).max().unwrap_or(0);
-        let room = RX_WINDOW.saturating_sub(held);
+        let room = RX_WINDOW.saturating_sub(held + arriving);
         let window = if room < ADSP_MAX_DATA { 0 } else { room };
         self.ep.set_recv_window(window.min(u16::MAX as usize) as u16);
     }
@@ -290,6 +292,13 @@ impl Hosted for AdspState {
             node_number: dg.src.node_number,
             socket_number: dg.src_socket,
         };
+        // The endpoint may ack this at once, and that ack must not offer the
+        // room that its data is about to take.
+        if let Ok(packet) = AdspPacket::parse(&dg.payload)
+            && packet.descriptor == AdspDescriptor::DataPacket
+        {
+            self.update_window(dg.payload.len() - AdspPacket::HEADER_LEN);
+        }
         self.ep.handle_datagram(src, &dg.payload, now);
         self.sort_events();
     }
@@ -546,7 +555,7 @@ impl<'a, P: Platform> AdspStream<'a, P> {
     /// Room was made; the window may have reopened.
     fn reopen_window(&self) {
         self.net.with(|inner| {
-            inner.get::<AdspState>(self.slot).update_window();
+            inner.get::<AdspState>(self.slot).update_window(0);
             inner.kick();
         });
     }
@@ -742,7 +751,7 @@ impl<P: Platform> Drop for AdspStream<'_, P> {
             }
             let id = self.id;
             s.outbound.retain(|_, v| *v != id);
-            s.update_window();
+            s.update_window(0);
             // The runner sends the CloseAdvice, then reclaims the socket if
             // this was the last thing on it.
             inner.kick();
