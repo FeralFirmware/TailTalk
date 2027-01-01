@@ -12,6 +12,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tailtalk_core::Micros;
 use tailtalk_core::adsp::{AdspEndpoint, AdspEvent};
 
+pub use tailtalk_core::adsp::ADSP_MIN_DATA;
+
 /// Advertised receive window. `tailtalk-core`'s default is deliberately
 /// small; a desktop has memory to spare and asks for more.
 const ADSP_RECV_WINDOW: u16 = 4096;
@@ -307,6 +309,8 @@ impl Adsp {
     fn handle_cmd(&mut self, cmd: ActorCmd) {
         match cmd {
             ActorCmd::SendData { conn_id, data, eom, reply } => {
+                let now = self.now();
+                self.endpoint.poll(now);
                 match self.endpoint.send(conn_id, &data, eom) {
                     Ok(write_id) => {
                         if let Some(plumbing) = self.streams.get_mut(&conn_id) {
