@@ -138,8 +138,8 @@ impl Role for StyleWriterRole {
         self.set_printer_drained(bytes >= WINDOW);
     }
 
-    fn printer_input(&mut self, data: &[u8], _now: Micros) {
-        StyleWriterRole::printer_input(self, data);
+    fn printer_input(&mut self, data: &[u8], now: Micros) {
+        StyleWriterRole::printer_input(self, data, now);
     }
 
     fn poll_event(&mut self) -> Option<RoleEvent> {

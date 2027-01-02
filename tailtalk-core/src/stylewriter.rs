@@ -509,9 +509,9 @@ impl StyleWriterRole {
     /// Bytes the printer produced (UART RX): forward down the data pipe.
     /// Silently dropped when no job is active, like a real printer's chatter
     /// after its host vanished.
-    pub fn printer_input(&mut self, data: &[u8]) {
+    pub fn printer_input(&mut self, data: &[u8], now: Micros) {
         if let State::Piping { conn, .. } = self.state {
-            let _ = self.endpoint.send(conn, data, false);
+            let _ = self.endpoint.send(conn, data, false, now);
         }
     }
 
@@ -673,11 +673,11 @@ impl StyleWriterRole {
                 // Two zero bytes, a zero byte and the data socket, then the
                 // user name as a Pascal string, zero padded to 70 bytes.
                 if data.len() < 5 {
-                    let _ = self.endpoint.send(conn, &RESULT_REJECTED, false);
+                    let _ = self.endpoint.send(conn, &RESULT_REJECTED, false, now);
                     return;
                 }
                 if self.busy() {
-                    let _ = self.endpoint.send(conn, &RESULT_BUSY, false);
+                    let _ = self.endpoint.send(conn, &RESULT_BUSY, false, now);
                     return;
                 }
                 let data_socket = data[3];
@@ -688,11 +688,11 @@ impl StyleWriterRole {
                 // AdspEvent::Opened carried it. Look it up from the
                 // connection the attention arrived on.
                 let Some(remote) = self.endpoint.remote_of(conn) else {
-                    let _ = self.endpoint.send(conn, &RESULT_REJECTED, false);
+                    let _ = self.endpoint.send(conn, &RESULT_REJECTED, false, now);
                     return;
                 };
 
-                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
                 self.job_request = print_request_block(data);
                 self.job_status_id = 0;
                 self.job_status.clear();
@@ -713,11 +713,11 @@ impl StyleWriterRole {
                     State::AwaitingCtrlClose { .. } => None,
                     State::Connecting { conn: pending } => Some(pending),
                     State::Idle | State::Piping { .. } => {
-                        let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                        let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
                         return;
                     }
                 };
-                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
                 if print_request_block(data) == self.job_request {
                     if let Some(pending) = waiting {
                         self.endpoint.abandon_open(pending);
@@ -733,7 +733,7 @@ impl StyleWriterRole {
                 } else {
                     OUTPUT_PENDING
                 };
-                let _ = self.endpoint.send(conn, &reply, false);
+                let _ = self.endpoint.send(conn, &reply, false, now);
             }
             ATTN_END_SESSION => {
                 // On the data connection this ends the job. On any other
@@ -743,7 +743,7 @@ impl StyleWriterRole {
                 {
                     // The Mac discards the two reply bytes. Then expect it to
                     // close.
-                    let _ = self.endpoint.send(conn, &[0xFF, 0xFF], false);
+                    let _ = self.endpoint.send(conn, &[0xFF, 0xFF], false, now);
                     self.enter(
                         State::Piping {
                             conn: dc,
@@ -760,28 +760,28 @@ impl StyleWriterRole {
                     {
                         self.events.push_back(StyleWriterEvent::Rename(name));
                     }
-                    let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                    let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
                 }
             }
             ATTN_JOB_COUNT => {
                 let count = u16::from(self.busy());
-                let _ = self.endpoint.send(conn, &count.to_be_bytes(), false);
+                let _ = self.endpoint.send(conn, &count.to_be_bytes(), false, now);
             }
             ATTN_QUEUE_POSITION => {
                 // There is no queue behind the job in hand, so a Mac waiting
                 // on it is next.
                 let position = u16::from(self.busy());
-                let _ = self.endpoint.send(conn, &position.to_be_bytes(), false);
+                let _ = self.endpoint.send(conn, &position.to_be_bytes(), false, now);
             }
             ATTN_FAST_CLOCK_QUERY => {
                 let reply = match self.fast_clock {
                     FastClock::Supported => RESULT_ACCEPTED,
                     FastClock::Unsupported => FAST_CLOCK_UNAVAILABLE,
                 };
-                let _ = self.endpoint.send(conn, &reply, false);
+                let _ = self.endpoint.send(conn, &reply, false, now);
             }
             ATTN_SERIAL_OPTIONS => {
-                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
                 if self.fast_clock == FastClock::Supported {
                     let external = data.first().is_some_and(|o| o & SERIAL_EXTERNAL_CLOCK != 0);
                     self.set_port_clock_for(conn, if external { PortClock::PrinterHski } else { PortClock::Normal });
@@ -796,15 +796,15 @@ impl StyleWriterRole {
                     let len = (len as usize).min(text.len()).min(JOB_STATUS_TEXT_LEN - 1);
                     self.job_status = text[..len].to_vec();
                 }
-                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
             }
             ATTN_JOB_USER => {
                 let reply = self.job_user_reply();
-                let _ = self.endpoint.send(conn, &reply, false);
+                let _ = self.endpoint.send(conn, &reply, false, now);
             }
             ATTN_JOB_STATUS => {
                 let reply = self.job_status_reply();
-                let _ = self.endpoint.send(conn, &reply, false);
+                let _ = self.endpoint.send(conn, &reply, false, now);
             }
             ATTN_SET_NAME => {
                 // A Pascal string of one length byte, then MacRoman bytes. It
@@ -816,34 +816,34 @@ impl StyleWriterRole {
                 {
                     self.pending_name = Some((conn, data[1..1 + len as usize].to_vec()));
                 }
-                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
             }
             ATTN_SERIAL_CONTROL_JF => match self.fast_clock {
                 FastClock::Supported => {
-                    let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                    let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
                     let fast = data.get(..2).is_some_and(|arg| arg != [0, 0]);
                     self.set_port_clock_for(conn, if fast { PortClock::Baud230400 } else { PortClock::Normal });
                 }
                 FastClock::Unsupported => {
-                    let _ = self.endpoint.send(conn, &SERIAL_CONTROL_REFUSED, false);
+                    let _ = self.endpoint.send(conn, &SERIAL_CONTROL_REFUSED, false, now);
                 }
             },
             ATTN_SERIAL_CONFIG => {
                 // Only ever the printer's usual 57600 baud, which the port
                 // runs at whenever the printer is out of its fast mode.
-                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
                 self.set_port_clock_for(conn, PortClock::Normal);
             }
             ATTN_SEND_BREAK | ATTN_BREAK_RECEIVED | ATTN_SERIAL_CONTROL_LOWER_JF => {
                 // Nothing for the port to do. For ATTN_BREAK_RECEIVED, 0x0000
                 // means no break has arrived.
-                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
             }
             _ => {
                 // Every attention is followed by a read of an in-band reply,
                 // and the Mac hangs for good if none comes. A guessed 0x0000
                 // fails visibly instead, and the code is in the RX log.
-                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false);
+                let _ = self.endpoint.send(conn, &RESULT_ACCEPTED, false, now);
             }
         }
     }
@@ -1149,14 +1149,14 @@ mod tests {
 
         // Bytes flow both ways verbatim.
         // Every command is a message of its own, EOM set, as the Mac sends it.
-        mac.send(data_conn, b"?", true).unwrap();
+        mac.send(data_conn, b"?", true, 0).unwrap();
         shuttle(&mut role, &mut mac, mac_addr, 300);
         assert_eq!(
             role.poll_event(),
             Some(StyleWriterEvent::ToPrinter(b"?".to_vec()))
         );
 
-        role.printer_input(b"CS\r");
+        role.printer_input(b"CS\r", 0);
         shuttle(&mut role, &mut mac, mac_addr, 400);
         let reply = loop {
             match mac.poll_event() {
@@ -1190,7 +1190,7 @@ mod tests {
         // Without fast clock support, the switch to fast mode never reaches
         // the printer, and the port options after it are answered and
         // nothing more.
-        mac.send(data_conn, &[FAST_CLOCK], true).unwrap();
+        mac.send(data_conn, &[FAST_CLOCK], true, 0).unwrap();
         shuttle(&mut role, &mut mac, mac_addr, 530);
         mac.send_attention(data_conn, ATTN_SERIAL_OPTIONS, &[0x40], 540)
             .unwrap();
@@ -1205,7 +1205,7 @@ mod tests {
             (560, &b"ab"[..], false),
             (570, &b"x"[..], true),
         ] {
-            mac.send(data_conn, bytes, eom).unwrap();
+            mac.send(data_conn, bytes, eom, 0).unwrap();
             shuttle(&mut role, &mut mac, mac_addr, at);
             assert_eq!(
                 role.poll_event(),
@@ -1267,7 +1267,7 @@ mod tests {
 
         // Data conn is up; now the client silently dies mid-job. Give the
         // role unackable data so its retransmit timer eventually gives up.
-        role.printer_input(b"status byte");
+        role.printer_input(b"status byte", 0);
         while role.poll_transmit().is_some() {}
         let mut now;
         for _ in 0..64 {
@@ -1358,7 +1358,7 @@ mod tests {
         shuttle(&mut role, &mut mac, mac_addr, 250);
         assert_eq!(in_band(&mut mac, data_conn), [0x00, 0x00]);
 
-        mac.send(data_conn, &[FAST_CLOCK], true).unwrap();
+        mac.send(data_conn, &[FAST_CLOCK], true, 0).unwrap();
         shuttle(&mut role, &mut mac, mac_addr, 300);
         let mut expected = alloc::vec![ToPrinter(alloc::vec![FAST_CLOCK])];
         for (at, options, event) in [
@@ -1383,7 +1383,7 @@ mod tests {
         assert_eq!(role_events(&mut role), []);
 
         // The client vanishes mid-job, as in vanished_client_resets_the_printer.
-        role.printer_input(b"status byte");
+        role.printer_input(b"status byte", 0);
         while role.poll_transmit().is_some() {}
         while let Some(now) = role.next_deadline() {
             role.poll(now);
@@ -1445,10 +1445,10 @@ mod tests {
         assert_eq!(ask(&mut role, &mut mac, data, ATTN_SERIAL_CONTROL_JF, &[0, 0], 250), [0xFF, 0xEF]);
         assert_eq!(ask(&mut role, &mut mac, data, ATTN_SERIAL_CONFIG, &[0x4C, 0x00], 260), [0, 0]);
         // Only a lone `h` is the switch. Inside data it is just a byte.
-        mac.send(data, &[FAST_CLOCK_SW], true).unwrap();
+        mac.send(data, &[FAST_CLOCK_SW], true, 0).unwrap();
         shuttle(&mut role, &mut mac, addr(10, 70), 270);
         assert_eq!(role.poll_event(), None);
-        mac.send(data, b"hh", true).unwrap();
+        mac.send(data, b"hh", true, 0).unwrap();
         shuttle(&mut role, &mut mac, addr(10, 70), 280);
         assert_eq!(role.poll_event(), Some(ToPrinter(b"hh".to_vec())));
 
@@ -1456,7 +1456,7 @@ mod tests {
         assert_eq!(ask(&mut role, &mut mac, data, ATTN_SERIAL_CONTROL_JF, &[0, 0], 250), [0, 0]);
         assert_eq!(ask(&mut role, &mut mac, data, ATTN_SERIAL_CONTROL_LOWER_JF, &[0x01, 0x01], 260), [0, 0]);
         assert_eq!(role_events(&mut role), []);
-        mac.send(data, &[FAST_CLOCK_SW], true).unwrap();
+        mac.send(data, &[FAST_CLOCK_SW], true, 0).unwrap();
         shuttle(&mut role, &mut mac, addr(10, 70), 270);
         assert_eq!(ask(&mut role, &mut mac, data, ATTN_SERIAL_CONTROL_JF, &[0, 1], 280), [0, 0]);
         assert_eq!(

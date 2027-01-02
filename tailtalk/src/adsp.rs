@@ -276,6 +276,8 @@ impl Adsp {
                             };
                             let now = self.now();
                             self.endpoint.handle_datagram(src, &p.payload, now);
+                            // The endpoint takes off what it accepted; `pump` passes that on.
+                            self.endpoint.set_recv_window(ADSP_RECV_WINDOW);
                         }
                         Err(e) => {
                             tracing::error!("ADSP socket error: {e}");
@@ -310,8 +312,7 @@ impl Adsp {
         match cmd {
             ActorCmd::SendData { conn_id, data, eom, reply } => {
                 let now = self.now();
-                self.endpoint.poll(now);
-                match self.endpoint.send(conn_id, &data, eom) {
+                match self.endpoint.send(conn_id, &data, eom, now) {
                     Ok(write_id) => {
                         if let Some(plumbing) = self.streams.get_mut(&conn_id) {
                             plumbing.writes.push_back((write_id, reply));
