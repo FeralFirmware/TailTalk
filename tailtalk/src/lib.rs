@@ -103,6 +103,8 @@ pub struct PacketProcessor {
 pub struct PacketProcessorBuilder {
     #[cfg(feature = "ethertalk")]
     ethernet_intf: Option<String>,
+    #[cfg(feature = "ethertalk")]
+    short_packets_via: Option<String>,
     localtalk_serial_path: Option<String>,
     tashtalk_features: tashtalk::TashTalkFeatures,
     pcap_path: Option<PathBuf>,
@@ -113,6 +115,8 @@ impl PacketProcessorBuilder {
         Self {
             #[cfg(feature = "ethertalk")]
             ethernet_intf: None,
+            #[cfg(feature = "ethertalk")]
+            short_packets_via: None,
             localtalk_serial_path: None,
             tashtalk_features: tashtalk::TashTalkFeatures::new(),
             pcap_path: None,
@@ -123,6 +127,17 @@ impl PacketProcessorBuilder {
     #[cfg(feature = "ethertalk")]
     pub fn ethernet(mut self, intf: &str) -> Self {
         self.ethernet_intf = Some(intf.to_string());
+        self
+    }
+
+    /// Send packets that are too short for Ethernet over `intf` instead, without
+    /// padding. It must be a Wi-Fi interface on the same network, and may be
+    /// the one given to `ethernet`. Not available on Windows.
+    ///
+    /// For receivers on Wi-Fi that drop padded packets, such as Newtons.
+    #[cfg(feature = "ethertalk")]
+    pub fn short_packets_via(mut self, intf: &str) -> Self {
+        self.short_packets_via = Some(intf.to_string());
         self
     }
 
@@ -161,7 +176,11 @@ impl PacketProcessorBuilder {
         // ── EtherTalk setup ──────────────────────────────────────────────────
         #[cfg(feature = "ethertalk")]
         let transport = if let Some(ref intf) = self.ethernet_intf {
-            Some(ethertalk::EtherTalkTransport::open(intf)?)
+            let mut transport = ethertalk::EtherTalkTransport::open(intf)?;
+            if let Some(ref wifi) = self.short_packets_via {
+                transport.short_packets_via(wifi)?;
+            }
+            Some(transport)
         } else {
             None
         };
@@ -878,6 +897,8 @@ pub struct Underlay {
 pub struct TalkStackBuilder {
     #[cfg(feature = "ethertalk")]
     ethernet_intf: Option<String>,
+    #[cfg(feature = "ethertalk")]
+    short_packets_via: Option<String>,
     localtalk_serial_path: Option<String>,
     tashtalk_features: tashtalk::TashTalkFeatures,
     #[cfg(feature = "ethertalk")]
@@ -894,6 +915,8 @@ impl TalkStack {
         TalkStackBuilder {
             #[cfg(feature = "ethertalk")]
             ethernet_intf: None,
+            #[cfg(feature = "ethertalk")]
+            short_packets_via: None,
             localtalk_serial_path: None,
             tashtalk_features: tashtalk::TashTalkFeatures::new(),
             #[cfg(feature = "ethertalk")]
@@ -912,6 +935,17 @@ impl TalkStackBuilder {
     #[cfg(feature = "ethertalk")]
     pub fn ethernet(mut self, intf: &str) -> Self {
         self.ethernet_intf = Some(intf.to_string());
+        self
+    }
+
+    /// Send packets that are too short for Ethernet over `intf` instead, without
+    /// padding. It must be a Wi-Fi interface on the same network, and may be
+    /// the one given to `ethernet`. Not available on Windows.
+    ///
+    /// For receivers on Wi-Fi that drop padded packets, such as Newtons.
+    #[cfg(feature = "ethertalk")]
+    pub fn short_packets_via(mut self, intf: &str) -> Self {
+        self.short_packets_via = Some(intf.to_string());
         self
     }
 
@@ -1015,6 +1049,9 @@ impl TalkStackBuilder {
         #[cfg(feature = "ethertalk")]
         if let Some(ref intf) = self.ethernet_intf {
             pp = pp.ethernet(intf);
+            if let Some(ref wifi) = self.short_packets_via {
+                pp = pp.short_packets_via(wifi);
+            }
         }
         if let Some(ref path) = self.localtalk_serial_path {
             pp = pp.localtalk(path);

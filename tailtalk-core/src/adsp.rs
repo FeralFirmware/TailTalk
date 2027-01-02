@@ -36,12 +36,37 @@ use crate::{Micros, Rand};
 /// 13-byte ADSP header, rounded down.
 pub const ADSP_MAX_DATA: usize = 572;
 
+/// Fewest stream bytes that fill an Ethernet frame without padding, which some
+/// receivers can't cope with. Writes are split so that no piece is smaller,
+/// unless the whole write is.
+pub const ADSP_MIN_DATA: usize = 12;
+
 /// Default advertised receive window. Small by design; hosts with memory to
 /// spare should call [`AdspEndpoint::set_recv_window`] instead of taking it.
 pub const DEFAULT_RECV_WINDOW: u16 = 1024;
 
-const RETRANSMIT_TIMEOUT: Micros = 3_000_000;
-const MAX_RETRIES: u8 = 5;
+/// How long to wait for an ack before the round trip has been measured, and
+/// the limits for when it has been. The wait doubles each time it runs out,
+/// after a few quick tries: losses are mostly from bad radio, not congestion.
+const RETRANSMIT_TIMEOUT: Micros = 1_000_000;
+const MIN_RETRANSMIT_TIMEOUT: Micros = 250_000;
+const MAX_RETRANSMIT_TIMEOUT: Micros = 2_000_000;
+const QUICK_RETRIES: u8 = 4;
+/// Most packets to have unacked at once: to begin with, after a loss, and when
+/// all goes well. A Newton loses most of a longer burst.
+const BURST_START: usize = 4;
+const BURST_MIN: usize = 2;
+const BURST_MAX: usize = 8;
+/// Close the connection when the far end has accepted nothing for this long.
+const STALL_LIMIT: Micros = 120_000_000;
+/// Once our data is acked, ask for another ack at these intervals in case the far end's reply
+/// was lost. Its answer shows that, long before its own timer would.
+const REPLY_CHECKS: [Micros; 5] = [300_000, 300_000, 600_000, 1_200_000, 2_400_000];
+/// The same after the far end's data stops, until it answers. Its last packet
+/// or our ack may have been lost, and then it waits for its own timer.
+const DATA_CHECKS: [Micros; 5] = [100_000, 200_000, 400_000, 800_000, 1_600_000];
+/// Don't ask for the same missing data again sooner than this.
+const ADVICE_INTERVAL: Micros = 250_000;
 const OPEN_RETRY_INTERVAL: Micros = 1_000_000;
 const MAX_OPEN_RETRIES: u8 = 5;
 /// Attention retransmission, on the same schedule as stream data.
@@ -51,6 +76,8 @@ const MAX_ATTN_RETRIES: u8 = 5;
 const CONNECTION_TIMEOUT: Micros = 30_000_000;
 /// The expiry of the connection timer that closes the connection.
 const CONNECTION_EXPIRIES: u8 = 4;
+/// How many closed connections to remember.
+const CLOSED_KEPT: usize = 4;
 
 /// Minimal big-endian helpers so this module does not need the byteorder
 /// crate's traits in scope everywhere.
@@ -112,6 +139,11 @@ struct InFlight {
     data: Vec<u8>,
     /// Whether or not this packet was marked as EOM.
     eom: bool,
+    sent_at: Micros,
+    /// Sent more than once, so an ack doesn't tell the round trip time.
+    resent: bool,
+    /// Still to be sent again in the current recovery.
+    due: bool,
 }
 
 impl InFlight {
@@ -137,6 +169,22 @@ struct PendingOpen {
     retries: u8,
 }
 
+/// A planned request for an ack, which shows whether we missed something.
+struct Check {
+    at: Micros,
+    /// The intervals to the ones after this, the next one first.
+    then: &'static [Micros],
+    /// An answer that shows nothing missing ends the checks.
+    until_answer: bool,
+}
+
+impl Check {
+    fn new(now: Micros, waits: &'static [Micros], until_answer: bool) -> Option<Self> {
+        let (first, then) = waits.split_first()?;
+        Some(Self { at: now + first, then, until_answer })
+    }
+}
+
 struct Connection {
     /// Our ConnID, placed in every outgoing packet. Inbound packets carry
     /// the peer's ConnID, which is the map key.
@@ -150,8 +198,20 @@ struct Connection {
     in_flight: VecDeque<InFlight>,
     /// Buffered requests waiting to be sent as packets
     pending_writes: VecDeque<PendingWrite>,
+    /// When the ack timer started, which covers the oldest unacked packet.
     last_tx: Micros,
+    /// Times the ack timer has run out since the last progress.
     retries: u8,
+    /// When the far end last accepted data, or there was none to accept.
+    last_progress: Micros,
+    /// Smoothed round trip time and its variation, once measured.
+    rtt: Option<(Micros, Micros)>,
+    /// How many packets may be unacked, see `BURST_START`.
+    burst: usize,
+    /// The next check for lost packets from the far end.
+    check: Option<Check>,
+    /// When we last asked the far end to send missing data again.
+    last_advice: Option<Micros>,
     /// Our attention sequence space (spec: AttnSendSeq). Attentions ride a
     /// sequence space of their own, separate from the data stream's.
     attn_send_seq: u32,
@@ -179,7 +239,11 @@ pub struct AdspEndpoint {
     listening: bool,
     recv_window: u16,
     connection_timeout: Micros,
+    /// The latest time we were told.
+    clock: Micros,
     connections: BTreeMap<u16, Connection>,
+    /// Connections that we closed last: key, far end, and close advice.
+    closed: VecDeque<(u16, ServiceAddress, Vec<u8>)>,
     pending_opens: BTreeMap<u16, PendingOpen>,
     rng: Rand,
     outbox: VecDeque<(ServiceAddress, Vec<u8>)>,
@@ -193,6 +257,8 @@ impl AdspEndpoint {
             listening: false,
             recv_window: DEFAULT_RECV_WINDOW,
             connection_timeout: CONNECTION_TIMEOUT,
+            clock: 0,
+            closed: VecDeque::new(),
             connections: BTreeMap::new(),
             pending_opens: BTreeMap::new(),
             rng: Rand::new(seed),
@@ -217,7 +283,8 @@ impl AdspEndpoint {
 
     /// Set the advertised receive window. Track free space in the data sink
     /// and shrink toward zero rather than dropping; every outgoing packet
-    /// carries the current value.
+    /// carries the current value. Accepted data is taken off it at once, so
+    /// set it again after each [`Self::handle_datagram`].
     ///
     /// Reopening a closed window is announced with an ack on every
     /// connection. A peer told zero stops sending, so nothing it sends will
@@ -279,7 +346,8 @@ impl AdspEndpoint {
     /// Returns this write's id; it counts as complete (fully cut into
     /// packets, see [`Self::writes_completed`]) once the peer's window has
     /// admitted every byte.
-    pub fn send(&mut self, conn: u16, data: &[u8], eom: bool) -> Result<u64, AdspError> {
+    pub fn send(&mut self, conn: u16, data: &[u8], eom: bool, now: Micros) -> Result<u64, AdspError> {
+        self.clock = self.clock.max(now);
         let key = self.key_by_handle(conn).ok_or(AdspError::NoSuchConnection)?;
         let c = self.connections.get_mut(&key).unwrap();
         c.writes_submitted += 1;
@@ -289,7 +357,7 @@ impl AdspEndpoint {
             offset: 0,
             eom,
         });
-        self.pump(key, None);
+        self.pump(key);
         Ok(id)
     }
 
@@ -344,7 +412,8 @@ impl AdspEndpoint {
         self.remove_with_advice(key);
     }
 
-    /// Forget a connection, telling the far end so. It needs no reply.
+    /// Forget a connection, telling the far end so. It sends no reply, so the
+    /// message is kept to repeat if the far end still talks to us.
     fn remove_with_advice(&mut self, key: u16) {
         let c = self.connections.remove(&key).unwrap();
         let pkt = AdspPacket {
@@ -358,10 +427,15 @@ impl AdspEndpoint {
         let mut buf = [0u8; AdspPacket::HEADER_LEN];
         pkt.to_bytes(&mut buf).expect("sized buffer");
         self.outbox.push_back((c.remote, buf.to_vec()));
+        if self.closed.len() == CLOSED_KEPT {
+            self.closed.pop_front();
+        }
+        self.closed.push_back((key, c.remote, buf.to_vec()));
     }
 
     /// Feed a received DDP payload addressed to our socket.
     pub fn handle_datagram(&mut self, src: ServiceAddress, payload: &[u8], now: Micros) {
+        self.clock = self.clock.max(now);
         let Ok(packet) = AdspPacket::parse(payload) else {
             return;
         };
@@ -370,6 +444,17 @@ impl AdspEndpoint {
         if let Some(c) = self.connections.get_mut(&packet.connection_id) {
             c.timer_start = now;
             c.timer_expiries = 0;
+        } else if matches!(packet.descriptor, AdspDescriptor::DataPacket | AdspDescriptor::ControlPacket)
+            && let Some((_, to, advice)) =
+                self.closed.iter().rev().find(|(key, to, _)| *key == packet.connection_id && *to == src)
+        {
+            // Only once it has everything up to our close. Until then it would
+            // ignore the advice as out of order, and hearing from us would keep
+            // it from giving up on the connection.
+            if advice[2..6] == packet.next_recv_seq.to_be_bytes() {
+                self.outbox.push_back((*to, advice.clone()));
+            }
+            return;
         }
 
         if packet.flags & AdspPacket::FLAG_ATTENTION != 0 {
@@ -404,13 +489,13 @@ impl AdspEndpoint {
                     self.events.push_back(AdspEvent::OpenFailed { conn: our_id });
                 }
             }
-            AdspDescriptor::DataPacket | AdspDescriptor::ControlPacket => {
-                self.handle_data(packet, data, now)
-            }
+            AdspDescriptor::DataPacket => self.handle_data(packet, data, now),
+            // Anything after the header of a control packet is filler.
+            AdspDescriptor::ControlPacket => self.handle_data(packet, &[], now),
             AdspDescriptor::RetransmitAdvice => {
                 let key = packet.connection_id;
                 self.apply_ack(packet, now);
-                self.resend_unacked(key, now);
+                self.resend_first(key, now);
             }
             AdspDescriptor::CloseAdvice
                 if self.connections.remove(&packet.connection_id).is_some() =>
@@ -429,7 +514,13 @@ impl AdspEndpoint {
             .connections
             .values()
             .filter(|c| !c.in_flight.is_empty())
-            .map(|c| c.last_tx + RETRANSMIT_TIMEOUT)
+            .map(|c| c.last_tx + c.retransmit_timeout())
+            .min();
+        let checks = self
+            .connections
+            .values()
+            .filter_map(|c| c.check.as_ref())
+            .map(|check| check.at)
             .min();
         let opens = self
             .pending_opens
@@ -447,14 +538,16 @@ impl AdspEndpoint {
             .values()
             .map(|c| c.timer_start + self.connection_timeout)
             .min();
-        [retrans, opens, attns, timers]
+        [retrans, checks, opens, attns, timers]
             .into_iter()
             .flatten()
             .min()
     }
 
-    /// Drive retransmission timers.
+    /// Drive retransmission timers. Call this before [`Self::send`] too, so
+    /// that the data's timers start from the right time.
     pub fn poll(&mut self, now: Micros) {
+        self.clock = self.clock.max(now);
         // Open request retries.
         let mut failed: Vec<u16> = Vec::new();
         let mut retry: Vec<(u16, ServiceAddress)> = Vec::new();
@@ -505,21 +598,21 @@ impl AdspEndpoint {
         let keys: Vec<u16> = self.connections.keys().copied().collect();
         for key in keys {
             let c = self.connections.get_mut(&key).unwrap();
-            if c.in_flight.is_empty() || now.saturating_sub(c.last_tx) < RETRANSMIT_TIMEOUT {
+            if let Some(check) = c.check.take_if(|check| now >= check.at) {
+                c.check = Check::new(now, check.then, check.until_answer);
+                self.send_control(key, AdspPacket::FLAG_ACK);
+            }
+            let c = self.connections.get_mut(&key).unwrap();
+            if c.in_flight.is_empty() || now.saturating_sub(c.last_tx) < c.retransmit_timeout() {
                 continue;
             }
-            // Saturating because `retries` is a `u8`: a give-up branch
-            // that only set a flag would let the tick re-enter every second
-            // until the counter wrapped. Removal below makes that
-            // unreachable here; the
-            // saturation keeps it unreachable if the removal ever moves.
-            c.retries = c.retries.saturating_add(1);
-            if c.retries > MAX_RETRIES {
+            if now.saturating_sub(c.last_progress) >= STALL_LIMIT {
                 self.connections.remove(&key);
                 self.events.push_back(AdspEvent::Closed { conn: key });
                 continue;
             }
-            self.resend_unacked(key, now);
+            c.retries = c.retries.saturating_add(1);
+            self.resend_first(key, now);
         }
 
         // Connection timers.
@@ -811,6 +904,8 @@ impl AdspEndpoint {
                 let skip = (diff as usize).min(data.len());
                 let fresh = &data[skip..];
                 c.recv_seq = packet.first_byte_seq.wrapping_add(total_len);
+                // The ack below must not offer the room that this data takes.
+                self.recv_window = self.recv_window.saturating_sub(fresh.len() as u16);
                 if !fresh.is_empty() || eom {
                     self.events.push_back(AdspEvent::Data {
                         conn: key,
@@ -822,6 +917,22 @@ impl AdspEndpoint {
             // else: pure duplicate, drop.
         }
 
+        // Something sent before this packet is missing. Ask for it, rather than
+        // wait for the far end's timer.
+        let missing = (packet.first_byte_seq.wrapping_sub(c.recv_seq) as i32) > 0;
+        if missing && c.last_advice.is_none_or(|at| now.saturating_sub(at) >= ADVICE_INTERVAL) {
+            c.last_advice = Some(now);
+            self.send_packet(key, AdspDescriptor::RetransmitAdvice, 0);
+        } else if !missing {
+            c.last_advice = None;
+        }
+        let c = self.connections.get_mut(&key).unwrap();
+        if total_len > 0 || missing {
+            c.check = Check::new(now, &DATA_CHECKS, true);
+        } else if c.check.as_ref().is_some_and(|check| check.until_answer) {
+            c.check = None;
+        }
+
         let wants_ack = packet.flags & AdspPacket::FLAG_ACK != 0;
         self.apply_ack(packet, now);
 
@@ -831,7 +942,7 @@ impl AdspEndpoint {
         if wants_ack {
             self.send_ack(key);
         }
-        self.pump(key, Some(now));
+        self.pump(key);
     }
 
     fn apply_ack(&mut self, packet: AdspPacket, now: Micros) {
@@ -842,12 +953,30 @@ impl AdspEndpoint {
         let max_valid = c.send_seq.wrapping_sub(c.oldest_unacked_seq);
         let acked = packet.next_recv_seq.wrapping_sub(c.oldest_unacked_seq);
         if acked > 0 && acked <= max_valid {
-            c.release_acked(packet.next_recv_seq);
+            c.release_acked(packet.next_recv_seq, now);
             c.oldest_unacked_seq = packet.next_recv_seq;
             c.retries = 0;
+            c.last_progress = now;
+            if c.in_flight.is_empty() {
+                c.check = Check::new(now, &REPLY_CHECKS, false);
+            }
+            c.last_tx = now;
+            if c.in_flight.iter().any(|sent| sent.due) {
+                // What followed the lost packet was lost or refused too.
+                self.resend_due(packet.connection_id, now);
+            } else {
+                c.burst = (c.burst + 1).min(BURST_MAX);
+            }
+        } else if c.retries > 0
+            && !c.in_flight.is_empty()
+            && now.saturating_sub(c.last_tx) >= MIN_RETRANSMIT_TIMEOUT
+        {
+            // The far end is back after a silence. Don't wait out the timer.
+            c.retries = 0;
+            self.resend_first(packet.connection_id, now);
         }
         let key = packet.connection_id;
-        self.pump(key, Some(now));
+        self.pump(key);
     }
 
     fn send_ack(&mut self, key: u16) {
@@ -857,11 +986,15 @@ impl AdspEndpoint {
     /// Send a control packet with no data. With the Ack Request flag this is
     /// a probe, which the far end must answer, and without it an ack.
     fn send_control(&mut self, key: u16, flags: u8) {
+        self.send_packet(key, AdspDescriptor::ControlPacket, flags);
+    }
+
+    fn send_packet(&mut self, key: u16, descriptor: AdspDescriptor, flags: u8) {
         let Some(c) = self.connections.get(&key) else {
             return;
         };
         let pkt = AdspPacket {
-            descriptor: AdspDescriptor::ControlPacket,
+            descriptor,
             connection_id: c.our_conn_id,
             first_byte_seq: c.send_seq,
             next_recv_seq: c.recv_seq,
@@ -875,11 +1008,15 @@ impl AdspEndpoint {
 
     /// Push queued writes into the window: cut data packets while the peer's
     /// receive window has room.
-    fn pump(&mut self, key: u16, now: Option<Micros>) {
+    fn pump(&mut self, key: u16) {
+        let now = self.clock;
         loop {
             let Some(c) = self.connections.get_mut(&key) else {
                 return;
             };
+            if c.in_flight.len() >= c.burst || c.in_flight.iter().any(|sent| sent.due) {
+                return;
+            }
             let Some(front) = c.pending_writes.front_mut() else {
                 return;
             };
@@ -889,13 +1026,17 @@ impl AdspEndpoint {
             let remaining = front.data.len() - front.offset;
             if remaining == 0 && front.eom {
                 // Bare EOM: consumes a phantom sequence byte, no window need.
-                let sent = InFlight { seq: c.send_seq, data: Vec::new(), eom: true };
+                let sent = InFlight {
+                    seq: c.send_seq,
+                    data: Vec::new(),
+                    eom: true,
+                    sent_at: now,
+                    resent: false,
+                    due: false,
+                };
                 let buf = c.data_packet(&sent, self.recv_window);
                 c.send_seq = sent.end();
-                c.in_flight.push_back(sent);
-                if let Some(now) = now {
-                    c.last_tx = now;
-                }
+                c.sending(sent, now);
                 c.pending_writes.pop_front();
                 c.writes_completed += 1;
                 self.outbox.push_back((c.remote, buf));
@@ -910,21 +1051,31 @@ impl AdspEndpoint {
                 return;
             }
 
-            let take = remaining.min(available).min(ADSP_MAX_DATA);
+            let mut take = remaining.min(available).min(ADSP_MAX_DATA);
+            if take < remaining {
+                // Leave enough for the last piece, and wait for the window to
+                // open further rather than send a sliver now.
+                let rest = remaining - take;
+                if rest < ADSP_MIN_DATA && take >= 2 * ADSP_MIN_DATA {
+                    take -= ADSP_MIN_DATA - rest;
+                } else if take < ADSP_MIN_DATA && in_flight > 0 {
+                    return;
+                }
+            }
             let sent = InFlight {
                 seq: c.send_seq,
                 data: front.data[front.offset..front.offset + take].to_vec(),
                 eom: front.eom && take == remaining,
+                sent_at: now,
+                resent: false,
+                due: false,
             };
             front.offset += take;
             let done = front.offset == front.data.len();
 
             let buf = c.data_packet(&sent, self.recv_window);
             c.send_seq = sent.end();
-            c.in_flight.push_back(sent);
-            if let Some(now) = now {
-                c.last_tx = now;
-            }
+            c.sending(sent, now);
             if done {
                 c.pending_writes.pop_front();
                 c.writes_completed += 1;
@@ -933,19 +1084,44 @@ impl AdspEndpoint {
         }
     }
 
-    /// Retransmits all unacknowledged data packets (Unchanged from when they were
-    /// first sent).
-    fn resend_unacked(&mut self, key: u16, now: Micros) {
+    /// Start to send all unacknowledged packets again, unchanged from when
+    /// they were first sent. First just the oldest: the answer shows whether
+    /// the rest are needed too.
+    fn resend_first(&mut self, key: u16, now: Micros) {
         let Some(c) = self.connections.get_mut(&key) else {
             return;
         };
-        if c.in_flight.is_empty() {
+        for sent in &mut c.in_flight {
+            sent.due = true;
+        }
+        c.burst = 1;
+        self.resend_due(key, now);
+        if let Some(c) = self.connections.get_mut(&key) {
+            c.burst = BURST_MIN;
+        }
+    }
+
+    /// Send the next packets that are due again, as many as may be unacked at
+    /// once, and ask for an ack.
+    fn resend_due(&mut self, key: u16, now: Micros) {
+        let recv_window = self.recv_window;
+        let Some(c) = self.connections.get_mut(&key) else {
             return;
+        };
+        let mut any = false;
+        for n in 0..c.burst.min(c.in_flight.len()) {
+            if core::mem::take(&mut c.in_flight[n].due) {
+                c.in_flight[n].resent = true;
+                self.outbox.push_back((c.remote, c.data_packet(&c.in_flight[n], recv_window)));
+                any = true;
+            }
         }
-        for sent in &c.in_flight {
-            self.outbox.push_back((c.remote, c.data_packet(sent, self.recv_window)));
+        if any {
+            c.last_tx = now;
+            // A Newton ignores data that it already has, even if the data asks
+            // for an ack. So if only the ack was lost, this gets another.
+            self.send_control(key, AdspPacket::FLAG_ACK);
         }
-        c.last_tx = now;
     }
 }
 
@@ -988,6 +1164,11 @@ impl Connection {
             pending_writes: VecDeque::new(),
             last_tx: now,
             retries: 0,
+            last_progress: now,
+            rtt: None,
+            burst: BURST_START,
+            check: None,
+            last_advice: None,
             attn_send_seq: 0,
             attn_recv_seq: 0,
             attn_in_flight: None,
@@ -996,6 +1177,24 @@ impl Connection {
             writes_submitted: 0,
             writes_completed: 0,
         }
+    }
+
+    /// Note a new packet as sent.
+    fn sending(&mut self, sent: InFlight, now: Micros) {
+        if self.in_flight.is_empty() {
+            self.last_progress = now;
+            self.last_tx = now;
+        }
+        self.in_flight.push_back(sent);
+        self.check = None;
+    }
+
+    /// How long to wait for an ack.
+    fn retransmit_timeout(&self) -> Micros {
+        let wait = self.rtt.map_or(RETRANSMIT_TIMEOUT, |(rtt, variation)| {
+            (rtt + 4 * variation).max(MIN_RETRANSMIT_TIMEOUT)
+        });
+        (wait << self.retries.saturating_sub(QUICK_RETRIES).min(4)).min(MAX_RETRANSMIT_TIMEOUT)
     }
 
     /// Frame a data packet, asking the far end for an ack.
@@ -1018,11 +1217,18 @@ impl Connection {
     /// through a packet, keep only that packet's unacked bytes.
     ///
     /// Must be called before `oldest_unacked_seq` is updated.
-    fn release_acked(&mut self, ack: u32) {
+    fn release_acked(&mut self, ack: u32, now: Micros) {
         let base = self.oldest_unacked_seq;
         let acked = ack.wrapping_sub(base);
         while let Some(front) = self.in_flight.front_mut() {
             if front.end().wrapping_sub(base) <= acked {
+                if !front.resent {
+                    let took = now.saturating_sub(front.sent_at);
+                    self.rtt = Some(match self.rtt {
+                        None => (took, took / 2),
+                        Some((rtt, var)) => ((7 * rtt + took) / 8, (3 * var + rtt.abs_diff(took)) / 4),
+                    });
+                }
                 self.in_flight.pop_front();
                 continue;
             }
@@ -1049,6 +1255,14 @@ mod tests {
         }
     }
 
+    /// Hand over a packet the way a host with room to spare does: the window
+    /// is as wide afterwards as it was before.
+    fn deliver(ep: &mut AdspEndpoint, src: ServiceAddress, packet: &[u8], now: Micros) {
+        let window = ep.recv_window;
+        ep.handle_datagram(src, packet, now);
+        ep.set_recv_window(window);
+    }
+
     /// Pipe every queued transmit from `a` into `b` and vice versa until
     /// both are drained. Returns the number of packets moved.
     fn shuttle(a: &mut AdspEndpoint, a_addr: ServiceAddress, b: &mut AdspEndpoint, b_addr: ServiceAddress, now: Micros) -> usize {
@@ -1057,13 +1271,13 @@ mod tests {
             let mut progressed = false;
             while let Some((dest, payload)) = a.poll_transmit() {
                 assert_eq!(dest.node_number, b_addr.node_number);
-                b.handle_datagram(a_addr, &payload, now);
+                deliver(b, a_addr, &payload, now);
                 moved += 1;
                 progressed = true;
             }
             while let Some((dest, payload)) = b.poll_transmit() {
                 assert_eq!(dest.node_number, a_addr.node_number);
-                a.handle_datagram(b_addr, &payload, now);
+                deliver(a, b_addr, &payload, now);
                 moved += 1;
                 progressed = true;
             }
@@ -1101,7 +1315,7 @@ mod tests {
     fn handshake_data_eom_and_close() {
         let (mut client, ca, mut server, sa, client_conn, server_conn) = connect_pair();
 
-        client.send(client_conn, b"hello printer", true).unwrap();
+        client.send(client_conn, b"hello printer", true, 0).unwrap();
         shuttle(&mut client, ca, &mut server, sa, 1000);
         match server.poll_event() {
             Some(AdspEvent::Data { conn, data, eom }) => {
@@ -1113,7 +1327,7 @@ mod tests {
         }
 
         // Reply the other way.
-        server.send(server_conn, b"ok", false).unwrap();
+        server.send(server_conn, b"ok", false, 0).unwrap();
         shuttle(&mut client, ca, &mut server, sa, 2000);
         assert!(matches!(
             client.poll_event(),
@@ -1139,7 +1353,7 @@ mod tests {
         // Capture the attention packet so we can replay it (a retransmit).
         let (dest, attn_pkt) = client.poll_transmit().unwrap();
         assert_eq!(dest.node_number, 20);
-        server.handle_datagram(ca, &attn_pkt, 100);
+        deliver(&mut server, ca, &attn_pkt, 100);
 
         match server.poll_event() {
             Some(AdspEvent::Attention { conn, code, data }) => {
@@ -1156,7 +1370,7 @@ mod tests {
         assert_eq!(hdr.descriptor, AdspDescriptor::ControlPacket);
 
         // Retransmitted attention (same seq): acked again, delivered once.
-        server.handle_datagram(ca, &attn_pkt, 200);
+        deliver(&mut server, ca, &attn_pkt, 200);
         assert!(server.poll_transmit().is_some(), "retransmit still acked");
         assert!(server.poll_event().is_none(), "no duplicate delivery");
     }
@@ -1217,10 +1431,10 @@ mod tests {
     fn unacknowledged_data_gives_up_and_removes_the_connection() {
         let (mut client, _ca, _server, _sa, client_conn, _sc) = connect_pair();
 
-        client.send(client_conn, b"never acked", false).unwrap();
+        client.send(client_conn, b"never acked", false, 0).unwrap();
         let mut now = 0;
-        for _ in 0..(MAX_RETRIES as u64 + 2) {
-            now += RETRANSMIT_TIMEOUT + 1;
+        for _ in 0..(STALL_LIMIT / MAX_RETRANSMIT_TIMEOUT + 2) {
+            now += MAX_RETRANSMIT_TIMEOUT + 1;
             client.poll(now);
             while client.poll_transmit().is_some() {}
         }
@@ -1236,7 +1450,7 @@ mod tests {
 
         // Further ticks must find nothing to do, rather than re-entering
         // the give-up branch on a connection that never went away.
-        now += RETRANSMIT_TIMEOUT + 1;
+        now += MAX_RETRANSMIT_TIMEOUT + 1;
         client.poll(now);
         assert!(client.poll_event().is_none(), "teardown must happen once");
     }
@@ -1273,21 +1487,21 @@ mod tests {
 
         // Server slams its window shut and tells the client (via an ack).
         server.set_recv_window(0);
-        server.send(server_conn, b"", false).unwrap(); // no-op, no packet
+        server.send(server_conn, b"", false, 0).unwrap(); // no-op, no packet
         // Provoke a window update: send data client->server; server acks
         // with window 0.
-        client.send(client_conn, b"x", false).unwrap();
+        client.send(client_conn, b"x", false, 0).unwrap();
         shuttle(&mut client, ca, &mut server, sa, 100);
         while server.poll_event().is_some() {}
 
         // Client queues more data; window 0 means nothing may fly.
-        client.send(client_conn, b"blocked bytes", false).unwrap();
+        client.send(client_conn, b"blocked bytes", false, 0).unwrap();
         assert!(client.poll_transmit().is_none(), "window is closed");
         assert_eq!(client.tx_backlog(client_conn), 13);
 
         // Server reopens the window and acks; client resumes.
         server.set_recv_window(512);
-        server.send(server_conn, b"go", false).unwrap();
+        server.send(server_conn, b"go", false, 0).unwrap();
         shuttle(&mut client, ca, &mut server, sa, 200);
         assert!(matches!(
             server.poll_event(),
@@ -1302,10 +1516,10 @@ mod tests {
 
         // Server closes its window and the client hears about it.
         server.set_recv_window(0);
-        client.send(client_conn, b"x", false).unwrap();
+        client.send(client_conn, b"x", false, 0).unwrap();
         shuttle(&mut client, ca, &mut server, sa, 100);
         while server.poll_event().is_some() {}
-        client.send(client_conn, b"blocked", false).unwrap();
+        client.send(client_conn, b"blocked", false, 0).unwrap();
         assert!(client.poll_transmit().is_none(), "window is closed");
 
         // The server reopens and has nothing of its own to say. The reopen
@@ -1323,7 +1537,7 @@ mod tests {
     fn lost_data_is_retransmitted() {
         let (mut client, ca, mut server, sa, client_conn, _server_conn) = connect_pair();
 
-        client.send(client_conn, b"lost", false).unwrap();
+        client.send(client_conn, b"lost", false, 0).unwrap();
         // Drop the packet on the floor.
         let _ = client.poll_transmit().unwrap();
         assert_eq!(client.tx_backlog(client_conn), 4);
@@ -1345,11 +1559,11 @@ mod tests {
     fn data_after_an_acked_eom_is_resent_as_first_sent() {
         let (mut client, ca, mut server, sa, client_conn, _server_conn) = connect_pair();
 
-        client.send(client_conn, b"abc", true).unwrap();
-        client.send(client_conn, b"defgh", true).unwrap();
+        client.send(client_conn, b"abc", true, 0).unwrap();
+        client.send(client_conn, b"defgh", true, 0).unwrap();
         let (_, first) = client.poll_transmit().unwrap();
         let (_, lost) = client.poll_transmit().unwrap();
-        server.handle_datagram(ca, &first, 100);
+        deliver(&mut server, ca, &first, 100);
         shuttle(&mut client, ca, &mut server, sa, 100);
         assert!(matches!(
             server.poll_event(),
@@ -1360,7 +1574,7 @@ mod tests {
         client.poll(deadline);
         let (_, resent) = client.poll_transmit().expect("retransmitted");
         assert_eq!(resent, lost);
-        server.handle_datagram(ca, &resent, deadline);
+        deliver(&mut server, ca, &resent, deadline);
         assert!(matches!(
             server.poll_event(),
             Some(AdspEvent::Data { data, eom: true, .. }) if data == b"defgh"
@@ -1375,11 +1589,11 @@ mod tests {
     fn a_lost_bare_eom_is_resent() {
         let (mut client, ca, mut server, sa, client_conn, _server_conn) = connect_pair();
 
-        client.send(client_conn, b"abc", false).unwrap();
-        client.send(client_conn, b"", true).unwrap();
+        client.send(client_conn, b"abc", false, 0).unwrap();
+        client.send(client_conn, b"", true, 0).unwrap();
         let (_, data) = client.poll_transmit().unwrap();
         let _lost = client.poll_transmit().unwrap();
-        server.handle_datagram(ca, &data, 100);
+        deliver(&mut server, ca, &data, 100);
         shuttle(&mut client, ca, &mut server, sa, 100);
         assert!(matches!(
             server.poll_event(),
@@ -1395,16 +1609,241 @@ mod tests {
         ));
     }
 
+    /// Send `total` bytes to a Newton over a link that `lose` packets, with
+    /// 20 ms each way. Returns when the last byte arrived.
+    ///
+    /// A Newton drops data that it already has, or that follows a gap, without
+    /// any answer. (After 32 in a row it sends Retransmit Advice, which isn't
+    /// copied here.)
+    fn send_to_newton(total: usize, mut lose: impl FnMut(Micros, bool) -> bool) -> Option<Micros> {
+        let (mut mac, ma, mut newton, na, conn, newton_conn) = connect_pair();
+        newton.set_recv_window(2048);
+        let data: Vec<u8> = (0..total).map(|n| n as u8).collect();
+        mac.send(conn, &data, true, 0).unwrap();
+        let (mut now, mut got) = (1_000, Vec::new());
+        let mut link: VecDeque<(Micros, bool, Vec<u8>)> = VecDeque::new();
+        while now < 600_000_000 {
+            for to_newton in [true, false] {
+                let from = if to_newton { &mut mac } else { &mut newton };
+                while let Some((_, packet)) = from.poll_transmit() {
+                    if !lose(now, to_newton) {
+                        link.push_back((now + 20_000, to_newton, packet));
+                    }
+                }
+            }
+            while link.front().is_some_and(|(at, ..)| *at <= now) {
+                let (_, to_newton, packet) = link.pop_front().unwrap();
+                if to_newton {
+                    let p = AdspPacket::parse(&packet).unwrap();
+                    let expected = newton.connections.values().next().unwrap().recv_seq;
+                    if p.descriptor != AdspDescriptor::DataPacket || p.first_byte_seq == expected {
+                        deliver(&mut newton, ma, &packet, now);
+                    }
+                } else {
+                    deliver(&mut mac, na, &packet, now);
+                }
+            }
+            mac.poll(now);
+            while let Some(event) = newton.poll_event() {
+                if let AdspEvent::Data { data, conn, .. } = event {
+                    assert_eq!(conn, newton_conn);
+                    got.extend(data);
+                }
+            }
+            while let Some(event) = mac.poll_event() {
+                assert!(!matches!(event, AdspEvent::Closed { .. }), "gave up at {now}");
+            }
+            if got.len() == total && mac.tx_backlog(conn) == 0 {
+                assert_eq!(got, data);
+                return Some(now);
+            }
+            now += 5_000;
+        }
+        None
+    }
+
+    /// The Newton has the data, but its acks were lost. Sending the data again
+    /// gets no answer.
+    #[test]
+    fn lost_acks_from_a_newton_are_asked_for_again() {
+        let done = send_to_newton(4024, |now, to_newton| !to_newton && now < 200_000);
+        assert!(done.expect("stuck") < 3_000_000, "{done:?}");
+    }
+
+    #[test]
+    fn a_silence_of_half_a_minute_is_survived() {
+        let done = send_to_newton(4024, |now, _| (30_000..30_000_000).contains(&now));
+        assert!(done.expect("stuck") < 36_000_000, "{done:?}");
+    }
+
+    #[test]
+    fn a_bad_link_to_a_newton_still_works() {
+        let mut seed = 7u32;
+        let done = send_to_newton(50_000, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % 10 < 2
+        });
+        assert!(done.expect("stuck") < 120_000_000, "{done:?}");
+    }
+
+    /// Close advice gets no answer, so it may be lost unnoticed.
+    #[test]
+    fn a_lost_close_is_repeated() {
+        let (mut client, ca, mut server, sa, client_conn, server_conn) = connect_pair();
+        client.close(client_conn);
+        while client.poll_transmit().is_some() {}
+
+        server.send(server_conn, b"still there?", false, 0).unwrap();
+        shuttle(&mut client, ca, &mut server, sa, 1000);
+        assert_eq!(server.poll_event(), Some(AdspEvent::Closed { conn: server_conn }));
+    }
+
+    /// Typing on: small packets one after another, one of them lost. It must
+    /// be sent again while more are being sent, and without a flood.
+    #[test]
+    fn a_loss_while_sending_on_is_repaired_soon() {
+        let (mut client, ca, mut server, sa, conn, _) = connect_pair();
+        let (mut now, mut keys, mut most) = (0, 0, 0);
+        for n in 0..40u64 {
+            now = n * 100_000;
+            client.poll(now);
+            client.send(conn, b"newtdockkbdc\0\0\0\x04\0t\0\0", true, now).unwrap();
+            let mut sent = 0;
+            while let Some((_, packet)) = client.poll_transmit() {
+                sent += 1;
+                if n != 5 {
+                    deliver(&mut server, ca, &packet, now);
+                }
+            }
+            most = most.max(sent);
+            shuttle(&mut client, ca, &mut server, sa, now);
+            while let Some(event) = server.poll_event() {
+                keys += u32::from(matches!(event, AdspEvent::Data { .. }));
+            }
+            // The one lost at 0.5 s has been made up for by 1.5 s.
+            if n == 15 {
+                assert_eq!(keys, 16);
+            }
+        }
+        assert_eq!((keys, client.tx_backlog(conn)), (40, 0), "at {now}");
+        assert!(most <= BURST_MAX + 1, "{most} packets at once");
+    }
+
+    /// A Newton's own timer is 5 seconds. Receiving must not have to wait for
+    /// it each time a packet is lost.
+    #[test]
+    fn receiving_from_a_newton_seldom_waits_for_its_timer() {
+        let (mut mac, ma, mut newton, na, _, conn) = connect_pair();
+        // One packet at a time, so that no later one shows what is missing.
+        mac.set_recv_window(600);
+        deliver(&mut newton, ma, &{
+            let c = mac.connections.keys().next().copied().unwrap();
+            mac.send_ack(c);
+            mac.poll_transmit().unwrap().1
+        }, 0);
+        let data: Vec<u8> = (0..50_000).map(|n| n as u8).collect();
+        newton.send(conn, &data, true, 0).unwrap();
+        let (mut now, mut got, mut seed) = (1_000, Vec::new(), 7u32);
+        let mut link: VecDeque<(Micros, bool, Vec<u8>)> = VecDeque::new();
+        while got.len() < data.len() {
+            assert!(now < 60_000_000, "only {} bytes in a minute", got.len());
+            for to_mac in [true, false] {
+                let from = if to_mac { &mut newton } else { &mut mac };
+                while let Some((_, packet)) = from.poll_transmit() {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    if (seed >> 16) % 100 >= 15 {
+                        link.push_back((now + 10_000, to_mac, packet));
+                    }
+                }
+            }
+            while link.front().is_some_and(|(at, ..)| *at <= now) {
+                match link.pop_front().unwrap() {
+                    (_, true, packet) => deliver(&mut mac, na, &packet, now),
+                    (_, false, packet) => deliver(&mut newton, ma, &packet, now),
+                }
+            }
+            mac.poll(now);
+            if now % 5_000_000 == 1_000 {
+                newton.poll(now);
+            }
+            while let Some(event) = mac.poll_event() {
+                if let AdspEvent::Data { data, .. } = event {
+                    got.extend(data);
+                    // Read at once, which makes room for the next packet.
+                    mac.set_recv_window(0);
+                    mac.set_recv_window(600);
+                }
+            }
+            now += 5_000;
+        }
+        assert_eq!(got, data);
+    }
+
+    /// Once the far end shows that nothing is missing, leave it alone.
+    #[test]
+    fn checks_after_data_end_with_an_answer() {
+        let (mut client, ca, mut server, sa, _, server_conn) = connect_pair();
+        server.send(server_conn, b"hello", true, 0).unwrap();
+        shuttle(&mut client, ca, &mut server, sa, 1000);
+        let mut moved = 0;
+        for n in 1..50 {
+            client.poll(1000 + n * 100_000);
+            moved += shuttle(&mut client, ca, &mut server, sa, 1000 + n * 100_000);
+        }
+        assert_eq!(moved, 2, "one check and its answer");
+    }
+
+    /// A few losses in a row shouldn't add up to a long wait.
+    #[test]
+    fn the_first_resends_are_quick() {
+        let mut sent = 0;
+        let done = send_to_newton(3000, |now, to_newton| {
+            sent += u32::from(to_newton && now > 1_000);
+            to_newton && (1..=8).contains(&sent)
+        });
+        assert!(done.expect("stuck") < 1_700_000, "{done:?}");
+    }
+
+    /// Data sent after a pause must not look overdue at once.
+    #[test]
+    fn data_after_a_pause_is_sent_once() {
+        let (mut client, _ca, _server, _sa, conn, _) = connect_pair();
+        client.poll(20_000_000);
+        client.send(conn, b"once", false, 0).unwrap();
+        client.poll(20_001_000);
+        assert!(client.poll_transmit().is_some());
+        assert!(client.poll_transmit().is_none(), "sent twice");
+    }
+
+    /// A reply that was lost is asked for when the gap shows.
+    #[test]
+    fn a_lost_reply_is_asked_for() {
+        let (mut client, ca, mut server, sa, client_conn, server_conn) = connect_pair();
+        client.send(client_conn, b"request", false, 0).unwrap();
+        shuttle(&mut client, ca, &mut server, sa, 1000);
+        server.send(server_conn, b"reply", false, 0).unwrap();
+        while server.poll_transmit().is_some() {}
+        while client.poll_event().is_some() {}
+
+        let now = REPLY_CHECKS[0] + 2000;
+        client.poll(now);
+        shuttle(&mut client, ca, &mut server, sa, now);
+        assert!(matches!(
+            client.poll_event(),
+            Some(AdspEvent::Data { data, .. }) if data == b"reply"
+        ));
+    }
+
     #[test]
     fn duplicate_data_is_not_delivered_twice() {
         let (mut client, ca, mut server, _sa, client_conn, _sc) = connect_pair();
 
-        client.send(client_conn, b"once", false).unwrap();
+        client.send(client_conn, b"once", false, 0).unwrap();
         let (_, pkt) = client.poll_transmit().unwrap();
-        server.handle_datagram(ca, &pkt, 100);
+        deliver(&mut server, ca, &pkt, 100);
         assert!(matches!(server.poll_event(), Some(AdspEvent::Data { .. })));
 
-        server.handle_datagram(ca, &pkt, 200);
+        deliver(&mut server, ca, &pkt, 200);
         assert!(server.poll_event().is_none(), "duplicate delivered");
     }
 
@@ -1439,14 +1878,14 @@ mod tests {
             buf
         };
 
-        client.handle_datagram(sa, &req_ack(0x919C), 10);
+        deliver(&mut client, sa, &req_ack(0x919C), 10);
         let first = match client.poll_event() {
             Some(AdspEvent::Opened { conn, .. }) => conn,
             other => panic!("expected Opened, got {other:?}"),
         };
         assert_eq!(first, 0x919C);
 
-        client.handle_datagram(sa, &req_ack(0x9511), 20);
+        deliver(&mut client, sa, &req_ack(0x9511), 20);
         match client.poll_event() {
             Some(AdspEvent::Opened { conn, .. }) => assert_eq!(conn, 0x9511),
             other => panic!("expected re-announced Opened, got {other:?}"),
@@ -1465,7 +1904,7 @@ mod tests {
         let mut buf = vec![0u8; AdspPacket::HEADER_LEN + 1];
         pkt.to_bytes(&mut buf).unwrap();
         buf[AdspPacket::HEADER_LEN] = b'?';
-        client.handle_datagram(sa, &buf, 30);
+        deliver(&mut client, sa, &buf, 30);
 
         match client.poll_event() {
             Some(AdspEvent::Data { conn, data, .. }) => {
@@ -1507,7 +1946,7 @@ mod tests {
         // connection id and sequence numbers are the ones this client
         // expects - a lookup miss would pass the first assertion for the
         // wrong reason. `send` sets AckReq itself, so clear it here.
-        server.send(server_conn, b"payload", false).unwrap();
+        server.send(server_conn, b"payload", false, 0).unwrap();
         let (_dest, base) = server.poll_transmit().expect("server sends the data");
 
         let mut buf = base.clone();
@@ -1515,7 +1954,7 @@ mod tests {
         AdspPacket { flags: parsed.flags & !AdspPacket::FLAG_ACK, ..parsed }
             .to_bytes(&mut buf)
             .expect("sized buffer");
-        client.handle_datagram(sa, &buf, 1000);
+        deliver(&mut client, sa, &buf, 1000);
         while client.poll_event().is_some() {}
         assert!(
             client.poll_transmit().is_none(),
@@ -1528,7 +1967,7 @@ mod tests {
         AdspPacket { flags: parsed.flags | AdspPacket::FLAG_ACK, ..parsed }
             .to_bytes(&mut buf)
             .expect("sized buffer");
-        client.handle_datagram(sa, &buf, 2000);
+        deliver(&mut client, sa, &buf, 2000);
         assert!(
             client.poll_transmit().is_some(),
             "an AckReq packet must be answered"
@@ -1558,5 +1997,59 @@ mod tests {
             }
         }
         assert_eq!(sends, MAX_OPEN_RETRIES as usize);
+    }
+
+    /// A far end that missed the last data ignores close advice as out of
+    /// order. Repeating it would only keep that end from giving up.
+    #[test]
+    fn close_advice_is_repeated_only_to_a_far_end_that_has_everything() {
+        for lost in [false, true] {
+            let (mut client, ca, mut server, sa, client_conn, server_conn) = connect_pair();
+            server.send(server_conn, b"last words", true, 1_000).unwrap();
+            let (_, data) = server.poll_transmit().unwrap();
+            if !lost {
+                deliver(&mut client, sa, &data, 1_000);
+                while client.poll_transmit().is_some() {}
+            }
+            server.close(server_conn);
+            while server.poll_transmit().is_some() {} // the advice is lost
+
+            client.send(client_conn, b"hello?", true, 2_000).unwrap();
+            let (_, hello) = client.poll_transmit().unwrap();
+            deliver(&mut server, ca, &hello, 2_000);
+            assert_eq!(server.poll_transmit().is_some(), !lost, "data lost: {lost}");
+        }
+    }
+
+    /// An ack must not offer room that the data it acks has taken. Data that
+    /// was not accepted takes none.
+    #[test]
+    fn only_accepted_data_shrinks_the_window() {
+        let (mut client, _, mut server, sa, _, server_conn) = connect_pair();
+        client.set_recv_window(1000);
+        server.send(server_conn, &[1; 100], false, 1_000).unwrap();
+        let (_, first) = server.poll_transmit().unwrap();
+        server.send(server_conn, &[2; 100], false, 1_000).unwrap();
+        let (_, second) = server.poll_transmit().unwrap();
+        // Out of order, in order, and again.
+        for (packet, window) in [(&second, 1000), (&first, 900), (&first, 900)] {
+            client.handle_datagram(sa, packet, 1_000);
+            let mut reply = None;
+            while let Some((_, packet)) = client.poll_transmit() {
+                reply = Some(packet);
+            }
+            assert_eq!(AdspPacket::parse(&reply.unwrap()).unwrap().recv_window, window);
+        }
+    }
+
+    /// Data sent after an idle spell is new, whenever the last call was.
+    #[test]
+    fn data_sent_after_an_idle_spell_goes_out_once() {
+        let (mut client, _, _, _, client_conn, _) = connect_pair();
+        client.send(client_conn, b"good morning", true, 30_000_000).unwrap();
+        assert!(client.poll_transmit().is_some());
+        client.connections.values_mut().for_each(|c| c.timer_start = 30_000_000);
+        client.poll(30_000_100);
+        assert!(client.poll_transmit().is_none(), "sent again at once");
     }
 }

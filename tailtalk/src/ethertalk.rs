@@ -48,12 +48,22 @@ fn write_snap_header(
 
 pub struct EtherTalkTransport {
     pcap_rx: Option<pcap::Capture<pcap::Active>>,
+    /// Packets sent to the interface in `short_tx`, if that is another one.
+    short_rx: Option<pcap::Capture<pcap::Active>>,
     pcap_tx: Option<pcap::Capture<pcap::Active>>,
+    short_tx: Option<ShortTx>,
     pub our_mac: [u8; 6],
+}
+
+/// A Wi-Fi interface for packets too short for Ethernet, and its MAC address.
+struct ShortTx {
+    tx: pcap::Capture<pcap::Active>,
+    mac: [u8; 6],
 }
 
 pub struct EtherTalkTx {
     pcap_tx: Option<pcap::Capture<pcap::Active>>,
+    short_tx: Option<ShortTx>,
     our_mac: [u8; 6],
 }
 
@@ -120,7 +130,7 @@ impl EtherTalkTransport {
                     .promisc(true)
                     .open()?;
                 tracing::info!("EtherTalk pcap captures opened on {}", intf);
-                Ok(Self { pcap_rx: Some(rx), pcap_tx: Some(tx), our_mac })
+                Ok(Self { pcap_rx: Some(rx), short_rx: None, pcap_tx: Some(tx), short_tx: None, our_mac })
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -135,12 +145,35 @@ impl EtherTalkTransport {
                     .open()?;
 
                 tracing::info!("EtherTalk pcap captures opened on {}", intf);
-                Ok(Self { pcap_rx: Some(rx), pcap_tx: Some(tx), our_mac })
+                Ok(Self { pcap_rx: Some(rx), short_rx: None, pcap_tx: Some(tx), short_tx: None, our_mac })
             }
 
         
 
         
+    }
+
+    /// Send DDP packets to one node that are too short for Ethernet over
+    /// `intf`, without padding. It must be a Wi-Fi interface on the same
+    /// network, and may be the main one.
+    #[cfg(not(target_os = "windows"))]
+    pub fn short_packets_via(&mut self, intf: &str) -> anyhow::Result<()> {
+        let mac = mac_address_by_name(intf)?
+            .ok_or_else(|| anyhow::anyhow!("no MAC address found for interface {intf}"))?;
+        if mac.bytes() != self.our_mac {
+            let mut rx = pcap::Capture::from_device(intf)?.immediate_mode(true).open()?;
+            rx.filter(&format!("ether dst {mac} and ether[12:2] <= 1500"), true)?;
+            self.short_rx = Some(rx);
+        }
+        let tx = pcap::Capture::from_device(intf)?.open()?;
+        self.short_tx = Some(ShortTx { tx, mac: mac.bytes() });
+        tracing::info!("sending short packets over {intf}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn short_packets_via(&mut self, _intf: &str) -> anyhow::Result<()> {
+        anyhow::bail!("sending short packets over Wi-Fi isn't supported on Windows")
     }
 
     /// Returns `None` if pcap stream setup fails; the caller should abort the run loop.
@@ -150,9 +183,10 @@ impl EtherTalkTransport {
         addressing: addressing::AddressingHandle,
         token: CancellationToken,
     ) -> Option<EtherTalkTx> {
-        let EtherTalkTransport { pcap_rx, pcap_tx, our_mac } = self;
+        let EtherTalkTransport { pcap_rx, short_rx, pcap_tx, short_tx, our_mac } = self;
 
-        if let Some(rx_cap) = pcap_rx {
+        for rx_cap in [pcap_rx, short_rx].into_iter().flatten() {
+            let (ddp, addressing, token) = (ddp.clone(), addressing.clone(), token.clone());
             let rx_cap = match rx_cap.setnonblock() {
                 Ok(c) => c,
                 Err(e) => {
@@ -267,8 +301,23 @@ impl EtherTalkTransport {
             });
         }
 
-        Some(EtherTalkTx { pcap_tx, our_mac })
+        Some(EtherTalkTx { pcap_tx, short_tx, our_mac })
     }
+}
+
+/// Ethernet minimum frame size, without the checksum.
+const MIN_FRAME: usize = 60;
+
+/// A Phase 2 DDP frame to one node that Ethernet would have to pad, as sent
+/// from `mac`; `None` for any other frame.
+fn short_ddp(frame: &[u8], mac: [u8; 6]) -> Option<Vec<u8>> {
+    let ddp = frame.get(14..22) == Some(&[0xAA, 0xAA, 0x03, 0x08, 0x00, 0x07, 0x80, 0x9B]);
+    if !ddp || frame.len() >= MIN_FRAME || frame[0] & 1 != 0 {
+        return None;
+    }
+    let mut frame = frame.to_vec();
+    frame[6..12].copy_from_slice(&mac);
+    Some(frame)
 }
 
 impl EtherTalkTx {
@@ -322,11 +371,42 @@ impl EtherTalkTx {
     }
 
     pub fn sendpacket(&mut self, output_buf: &[u8], final_size: usize) {
+        if let Some(short) = &mut self.short_tx
+            && let Some(frame) = short_ddp(&output_buf[..final_size], short.mac)
+        {
+            if let Err(e) = short.tx.sendpacket(&*frame) {
+                tracing::error!("failed to send short packet: {e}");
+            }
+            return;
+        }
         if let Some(ref mut tx) = self.pcap_tx {
-            let padded_size = final_size.max(60); // Ethernet minimum frame size
+            let padded_size = final_size.max(MIN_FRAME);
             if let Err(e) = tx.sendpacket(&output_buf[..padded_size]) {
                 tracing::error!("failed to send packet: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{short_ddp, write_snap_header};
+
+    #[test]
+    fn only_short_ddp_to_one_node_goes_over_wifi() {
+        let frame = |to: u8, oui, kind, payload: usize| {
+            let mut buf = vec![7; 100];
+            let n = write_snap_header(&mut buf, [to; 6], [2; 6], oui, kind, payload);
+            buf.truncate(n + payload);
+            buf
+        };
+        let (apple, none) = ([8, 0, 7], [0; 3]);
+        let sent = short_ddp(&frame(4, apple, 0x809B, 34), [6; 6]).unwrap();
+        assert_eq!(sent.len(), 56);
+        assert_eq!(sent[..12], [4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6]);
+        assert_eq!(sent[12..], frame(4, apple, 0x809B, 34)[12..]);
+        assert_eq!(short_ddp(&frame(4, apple, 0x809B, 38), [6; 6]), None, "long enough");
+        assert_eq!(short_ddp(&frame(9, apple, 0x809B, 34), [6; 6]), None, "multicast");
+        assert_eq!(short_ddp(&frame(4, none, 0x80F3, 28), [6; 6]), None, "AARP");
     }
 }

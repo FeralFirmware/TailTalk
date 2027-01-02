@@ -598,7 +598,7 @@ impl<'a, P: Platform> AdspStream<'a, P> {
                 }
                 let n = room.min(data.len());
                 let eom = eom_at_end && n == data.len();
-                Some(match s.ep.send(key, &data[..n], eom) {
+                Some(match s.ep.send(key, &data[..n], eom, P::now()) {
                     Ok(_) => Ok(n),
                     Err(_) => Err(AdspError::Closed),
                 })
@@ -616,7 +616,7 @@ impl<'a, P: Platform> AdspStream<'a, P> {
                 Some(c) if !c.closed => c.key,
                 _ => return Err(AdspError::Closed),
             };
-            s.ep.send(key, &[], true).map_err(|_| AdspError::Closed)?;
+            s.ep.send(key, &[], true, P::now()).map_err(|_| AdspError::Closed)?;
             inner.kick();
             Ok(())
         })

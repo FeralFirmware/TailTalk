@@ -190,7 +190,7 @@ fn spawn_printer(
                     StyleWriterEvent::ToPrinter(bytes) => {
                         let reply = sim.feed(&bytes);
                         if !reply.is_empty() {
-                            role.printer_input(&reply);
+                            role.printer_input(&reply, now);
                         }
                     }
                     other => {
